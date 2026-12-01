@@ -3,9 +3,11 @@
 ## Purpose and dependency boundary
 
 `methods_evidence.py` inventories actual materials and produces **unverified
-candidates**, an editable six-part coverage matrix, and a validation report. It
-does not write the scientific chapter or `result.json`; the agent must do that
-from the actual case, task, and `output_contract` as directed by `SKILL.md`.
+candidates**, an editable six-part coverage matrix, and a validation report.
+`chapter_audit.py` then checks the actual chapter, its evidence map, and the
+current `result.json` against the original case contract. Neither tool writes
+the scientific chapter or invents case-specific result values; the agent must do
+that from the actual task and sources as directed by `SKILL.md`.
 
 - Runtime: Python 3.9 or newer; Python standard library only.
 - No package installation, global installation, network access, credentials, or
@@ -13,7 +15,8 @@ from the actual case, task, and `output_contract` as directed by `SKILL.md`.
 - Optional PDF conversion: the external `pdftotext` program, only when already
   available. The Python CLI itself does not invoke PDF conversion and does not
   parse PDF binaries.
-- Both `--materials` and `--output` are explicit and required for every command.
+- Both `--materials` and `--output` are explicit and required for every
+  `methods_evidence.py` command. The chapter auditor has its own explicit paths.
   Absolute paths allow invocation from any current working directory.
 
 ## Exact invocation
@@ -299,3 +302,179 @@ For real cases, additionally write the requested editable chapter and a
 `result.json` containing the actual `case_id` and every original
 `output_contract` field. The CLI deliberately does not invent that case-specific
 contract or its result values.
+
+## Final chapter audit
+
+`chapter_audit.py` closes the gap between a valid candidate ledger and a valid
+final deliverable. It does not generate prose. Run it only after writing the
+chapter, chapter map, and current result:
+
+```sh
+python /skills/weekly-skill/scripts/chapter_audit.py \
+  --chapter /app/output/methods-experiments.md \
+  --map /app/work/q9/chapter-map.json \
+  --materials /app/work/q9/materials \
+  --evidence-dir /app/work/q9/evidence \
+  --case /input/case.json \
+  --result /app/output/result.json \
+  --output /app/output/chapter-audit.json
+```
+
+All seven options are required. `--evidence-dir` names the existing output of
+`methods_evidence.py`; it must contain the current `evidence-ledger.json` and
+`coverage-matrix.json`. The auditor reruns ledger validation against current
+source bytes. `--output` must be distinct from every input and source file. The
+chapter and JSON inputs must be UTF-8. Standard JSON numeric constants such as
+`NaN` and `Infinity` are rejected.
+
+Exit status is 0 for a mechanically valid audit, 1 for a validation failure with
+a report, and 2 for usage, input, filesystem, or runtime failure. Reports are
+atomic and deterministic for identical input bytes. Disclosed gaps generate
+warnings and do not automatically make an otherwise valid audit fail.
+
+### Chapter-map top level
+
+The map is a JSON object with exactly these required top-level concepts:
+
+```json
+{
+  "schema_version": "1.0",
+  "case_id": "actual-case-id",
+  "requirements": [],
+  "parameters": [],
+  "steps": [],
+  "data_roles": [],
+  "gaps": []
+}
+```
+
+Additional fields are ignored, so keep the map minimal. IDs must be nonempty and
+unique within each record type. Every `chapter_quote` must be a nonempty,
+verbatim, exactly once-occurring substring of the final chapter. The same quote
+may support several records. Use a complete sentence, adjacent step lines, or a
+complete table row rather than an isolated number.
+
+### Requirements
+
+Each requirement has `id`, `dimension`, `status`, and `rationale`. The dimension
+is one of `procedure`, `setup`, `parameters`, `data`, `controls/metrics`,
+`reproducibility/limitations`, or `case_specific`. Each of the six general
+dimensions must occur at least once; add as many case-specific requirements as
+the actual task needs.
+
+- `covered` additionally requires `chapter_quote` and `evidence`.
+- `gap` additionally requires a `gap_id` registered in `gaps`.
+- `not_applicable` requires a substantive rationale explaining the case-specific
+  reason and must not attach chapter content or evidence.
+
+The requirement list records considered scope; it is not a claim that every
+scientific question is answered.
+
+### Parameters
+
+Each parameter record requires:
+
+| Field | Meaning |
+|---|---|
+| `id` | Unique map-local identifier |
+| `name` | Parameter name; a mapped candidate must have the same canonical name |
+| `value` | Finite number, string, or boolean actually used in the chapter |
+| `unit` | Unit string or explicit `null` when no unit is stated |
+| `scope` | Nonempty training, validation, testing, model, data, decoder, or other target scope |
+| `chapter_quote` | Exact chapter span containing the value and any non-null unit |
+| `rationale` | Why this source and scope support the row |
+| `evidence` | Reviewed candidates and/or direct source evidence |
+
+A mapped candidate must have kind `parameter` and a typed/numerically equal
+value. Strings do not silently coerce to numbers, and booleans do not coerce to
+0 or 1. Numeric surface matching accepts numerically equal representations, but
+does not infer units or convert scope.
+
+### Steps
+
+Each step requires `id`, consecutive positive `order`, `input`, `operation`,
+`output`, `decision`, `chapter_quote`, `rationale`, and `evidence`. List steps in
+execution order as 1 through N. All four process fields must be nonempty. When
+no branch or stopping judgment applies, `decision` must explain that reason;
+bare `N/A`, `none`, or `not applicable` is rejected. The exact chapter quote
+must actually support those fields; this semantic relationship still requires
+agent or human review.
+
+### Data roles
+
+Each record requires `id`, `role`, `purpose`, `conditions`, `chapter_quote`,
+`rationale`, and `evidence`. Role is exactly `train`, `validation`, or `test`.
+Purpose and conditions are nonempty. Equivalent duplicate role records are
+rejected. Use separate records for separate datasets or conditions; do not merge
+validation or test settings into training. The auditor validates declared role
+records, while the requirements and final read determine whether an applicable
+role was omitted.
+
+### Evidence objects
+
+A covered requirement, parameter, step, or data-role record uses:
+
+```json
+{
+  "candidate_ids": ["c000001"],
+  "direct": []
+}
+```
+
+At least one candidate ID or direct record is required. Candidate IDs must exist
+in the current ledger and have status `reviewed`; `unverified`, `needs_review`,
+and `rejected` candidates cannot support final chapter records.
+
+A direct record contains `source_path`, `line_start`, `line_end`, `page_start`,
+`page_end`, `quote`, `quote_sha256`, and `file_sha256`. Its rules are the same as
+for ledger evidence: normalized relative POSIX path inside materials, positive
+ordered line bounds, verbatim quote within that range, correct lowercase
+SHA-256 values, and form-feed-derived pages. Both page fields are null when the
+source has no form feed. Direct evidence is for source facts missed by the
+extractor, not for unsupported author decisions.
+
+### Gaps and placeholders
+
+Each gap requires unique `id`, `kind`, `question`, and exact `chapter_marker`.
+Kind and marker label must agree:
+
+| Kind | Marker label |
+|---|---|
+| `material_gap` | `MATERIAL GAP` |
+| `author_confirm` | `AUTHOR CONFIRM` |
+| `source_conflict` | `SOURCE CONFLICT` |
+
+The complete marker occurs exactly once in the chapter, and every explicit
+marker in the chapter must be registered once. Malformed or unterminated markers
+are errors. Numbers and words such as `TODO` or `待补充` inside a properly
+registered gap marker are treated as part of that disclosure, not as independent
+results or placeholders. Outside a registered marker, common TODO/TBD/FIXME,
+insertion placeholders, `lorem ipsum`, `待补充`, `待定`, and `占位` are errors.
+
+### Numeric claims and output contract
+
+Every numeric token outside a mapped chapter quote produces
+`unmapped_numeric_claim`, except structural Markdown heading numbers,
+ordered-list markers, and numbers inside registered gap markers. This lexical
+check includes version identifiers such as `v2` or `abc123`; map the containing
+sentence when they are real experimental facts. The check does not prove that
+the number is scientifically correct or that every nonnumeric claim is mapped.
+
+The auditor reads the original `case_id` and `output_contract`. It supports
+JSON-Schema `properties`, a `fields` mapping or list, separate `required_fields`
+and `optional_fields`, a list of field names, and a plain field mapping. Every
+original field must remain in `result.json`; declared top-level field types are
+checked when available. Unknown or malformed contract forms fail rather than
+silently weakening the contract. The result's actual `case_id` must match both
+case and map.
+
+### Audit report and limits
+
+`chapter-audit.json` contains the chapter SHA-256, actual case ID, record counts,
+direct-evidence and numeric-scan counts, sorted errors, and sorted warnings.
+`valid: true` means only that the implemented mechanical checks passed. It is
+not scientific validation, a prose-quality judgment, proof of semantic
+completeness, or a platform score. In particular, the tool cannot decide whether
+a rationale is scientifically sound or whether a paraphrased step field is
+faithful to its chapter quote.
+

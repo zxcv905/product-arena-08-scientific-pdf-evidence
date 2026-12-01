@@ -1,114 +1,113 @@
 ---
 name: methods-evidence-rescue
-description: Rescue methods and experimental-section writing from scattered configs, logs, code, tables, and paper text by building source-bound evidence candidates, checking six-part coverage, and exposing gaps without inventing facts. Use when drafting or repairing a complete methods/experiments deliverable whose claims, parameters, splits, metrics, and reproducibility details must remain traceable. Do not trigger for general writing that has no methods, experimental, or scientific source materials.
+description: Write or reconstruct methods and experiment chapters from supplied papers, logs, code, configurations, and tables with exact source evidence and scoped training, validation, and testing conditions. Use for source-grounded methods or experiment section drafting and repair. Do not use for unrelated prose polishing or to invent missing experiments.
 ---
 
-# Methods evidence rescue
+# Methods and Experiments Evidence Rescue
 
-Produce the requested chapter **and** its audit trail. The extractor supplies
-leads, not facts; the full source context and actual task contract control the
-writing. Do not reduce this workflow to a generic chapter template.
+Produce the requested chapter, not merely an evidence ledger. Treat extraction candidates as leads, write from reviewed source context, and finish with an end-to-end audit of the actual chapter and `result.json`.
 
-## Required workflow
+## Non-negotiable rules
 
-1. **Read the actual case before drafting.** Read `/input/case.json` and the
-   actual supplied `task.md` in full, including audience, language, genre,
-   formatting, input paths, and the original `output_contract`. Inspect the real
-   materials named by the case rather than trusting filenames or domain labels.
-   Record every required result field before writing anything. Do not assume a
-   fixed result schema from this Skill.
+- Read the actual `/input/task.md`, `/input/case.json`, and every listed attachment. The case and its `output_contract` override any default filename, section, language, length, or result example here.
+- Preserve the original `case_id` and every original output-contract field, name, nesting, and declared type. Do not replace the requested schema with this skill's internal evidence schema.
+- Never invent a parameter, unit, sample count, step, dataset role, software or hardware version, baseline, metric, result, citation, command, or limitation. Do not transfer a value between training, validation, and testing merely because the values look related.
+- Distinguish source fact, author inference, unresolved conflict, and missing information. A reviewed candidate is source-located, not automatically true or relevant.
+- Write in the requested language, terminology, tense, person, and length. Use continuous academic prose where requested; do not expose JSON, internal candidate IDs, or audit commentary in the chapter unless the task asks for them.
+- Keep all runtime work under `/app/work` and editable deliverables under `/app/output`. Do not download dependencies or use the network.
 
-2. **Establish work and output areas.** Use `/app/work` for staging and scratch;
-   put editable deliverables in `/app/output`. Save an honest partial
-   `/app/output/methods-experiments.md` and a contract-conformant partial
-   `/app/output/result.json` early, then improve them. A partial result must say
-   exactly what is missing or unchecked. If an Office or other rendered editable
-   format is requested, also provide the required real PDF/PNG preview.
+## 1. Intake and an honest partial result
 
-3. **Stage only actual evidence.** Inventory the supplied files. Preserve their
-   relative paths when copying text-like inputs into `/app/work/materials`.
-   Supported suffixes and extraction boundaries are in
-   [references/guide.md](references/guide.md). For a needed real PDF, if
-   `pdftotext` is available, run `pdftotext -layout ACTUAL.pdf
-   /app/work/materials/ACTUAL.txt`; retain form feeds so page evidence works.
-   Never pass the PDF binary itself off as decoded text. If extraction fails or
-   `pdftotext` is absent, record a material gap and continue with other evidence.
-   Do not download dependencies or access the network.
+Resolve the actual attachment paths from the case; do not assume a fixed materials tree. Record:
 
-4. **Build an early candidate ledger and matrix.** Run:
+- requested chapter scope, audience, language, length, and citation style;
+- original output-contract fields and types;
+- requested experimental roles and comparisons;
+- source files available, unreadable, or absent.
 
-   ```sh
-   python /skills/weekly-skill/scripts/methods_evidence.py build \
-     --materials /app/work/materials --output /app/output
-   ```
+Choose the contract-required chapter path. If none is specified, use `/app/output/methods-experiments.md`. Create `/app/output/result.json` early with the actual `case_id`, every contract field, an honest non-success status while incomplete, available sources, explicit uncertainty, and change records. Update this file as real artifacts become available.
 
-   This writes `evidence-ledger.json`, `coverage-matrix.json`, and
-   `validation-report.json`. The JSON files are editable. The tool inventories
-   only actual UTF-8 text-like files and labels every extraction as a candidate.
-   Review `inventory`, `skipped`, `review`, coverage gaps, and validation errors.
+## 2. Stage and read the evidence
 
-5. **Read source first, then write the full requested artifact.** Read the full
-   relevant configs, logs, code, tables, and extracted paper text—not merely the
-   candidate lines. Reconstruct procedure order, conditions, inputs, outputs,
-   and decision points only where the sources support them. Follow the case's
-   requested organization and style while covering, as applicable:
-   - procedure;
-   - setup, including hardware/software/runtime;
-   - parameters and their scope;
-   - data identity/version/preprocessing and **separate training, validation,
-     and testing** roles and splits;
-   - controls/baselines, metrics, repetitions, and statistics; and
-   - commands/code version/seeds plus concrete limitations and failure scopes.
+Copy supplied text-like materials into a separate staging directory such as `/app/work/q9/materials`, preserving relative names. For a supplied PDF, check for `pdftotext`; when available, run `pdftotext -layout -enc UTF-8 SOURCE.pdf STAGED.txt`. Retain page breaks and record extraction failure rather than guessing PDF content. Do not treat a generated extraction as an independent confirmation of its source PDF.
 
-   Never transfer a training condition to validation or testing, merge validation
-   with test, or invent a missing split. Do not turn a logged outcome into a
-   general scientific conclusion. Preserve distinctions among config defaults,
-   overrides, commands, and observed log records.
+Build the candidate inventory once:
 
-6. **Map claims exactly.** For every parameter, step, dataset fact, metric,
-   numerical result, and other material claim, retain an editable mapping to the
-   candidate id when available and always to `relative/file#Lstart-Lend` plus
-   `p.N` when form-feed pages exist. Quotes must be verbatim source substrings.
-   Add direct source mappings for important facts the conservative extractor did
-   not capture; absence of a candidate is not absence from the source. Do not add
-   a source after the fact merely to make an unsupported sentence look grounded.
+```bash
+python /skills/weekly-skill/scripts/methods_evidence.py build \
+  --materials /app/work/q9/materials \
+  --output /app/work/q9/evidence
+```
 
-7. **Resolve review state honestly.** Compare candidate values with surrounding
-   source context. Keep `unverified` until checked, use `needs_review` for an
-   unresolved issue, use `reviewed` only for human/agent source review (not truth
-   certification), and `rejected` for a bad extraction. Same-name values in
-   different explicit scopes are not conflicts. Equal explicit scopes with
-   different values require precedence review; unscoped differences are only
-   possible conflicts. Preserve corroborating sources deliberately rather than
-   blindly deleting duplicates.
+Read `evidence-ledger.json`, `coverage-matrix.json`, and `validation-report.json`. Then read the full relevant configuration, log, code, table, and extracted-paper context around every fact used. The extractor supports only documented UTF-8 text-like subsets. It does not replace reading the sources and does not establish scientific correctness.
 
-8. **Expose gaps and questions in the chapter and result.** Use explicit markers
-   such as `[AUTHOR CONFIRM: exact question]`, `[MATERIAL GAP: missing item]`,
-   and `[SOURCE CONFLICT: scoped values and unresolved precedence]`. Never fill a
-   gap with a plausible value. Limitations must identify the evidenced failure
-   scenario or applicable scope; if none is evidenced, ask rather than write a
-   generic disclaimer. Include change records describing substantive edits and
-   PDF-text derivatives.
+Review candidates used in the chapter by changing `status` to `reviewed` and adding a concise source-context note. Mark a false or inapplicable candidate `rejected` with a reason. Use `needs_review` for an unresolved duplicate or conflict; never cite an unresolved or rejected candidate as chapter support. After any manual ledger edit, recompute the derived `review` and coverage consistently with the rules in `references/guide.md`, then validate. Do not rerun `build` over reviewed files.
 
-9. **Validate after edits and before finishing.** Run:
+## 3. Draft the complete chapter before elaborate auditing
 
-   ```sh
-   python /skills/weekly-skill/scripts/methods_evidence.py validate \
-     --materials /app/work/materials --output /app/output
-   ```
+Derive the section plan from the task and evidence. Consider the following six dimensions, but merge, omit, or rename sections when the actual assignment requires it:
 
-   Validation checks structure, current source paths/bytes, exact quote and
-   line/page containment, hashes, duplicate/conflict review state, and matrix
-   consistency. It does not establish scientific correctness or chapter quality.
-   If validation fails, fix the evidence or report the remaining failure; never
-   hide it. See the guide before manually changing candidates because review and
-   coverage metadata must stay synchronized.
+1. **Procedure:** ordered, executable steps with inputs, operations, outputs, and decision or stopping conditions.
+2. **Setup:** hardware, software and library versions, operating system or runtime, and code identity when supplied.
+3. **Parameters:** a parameter table with name, value, unit, applicable stage or target, and source. Distinguish training, validation, testing, model, decoder, and data scopes.
+4. **Data:** identity and version, preprocessing, sample counts, and the distinct purposes and conditions of training, validation, and testing.
+5. **Controls and metrics:** baselines or controls and versions, comparable budgets, metric definitions, repetitions, and statistical treatment when supported.
+6. **Reproducibility and limitations:** commands, code and data versions, seeds, environment, applicability limits, failure conditions, and unresolved decisions.
 
-10. **Finish the actual contract.** Keep the manuscript, ledger, matrix, source
-    mappings, uncertainty/questions, and change records editable. Write
-    `/app/output/result.json` with the actual `case_id` and **every field from the
-    original `output_contract`**, preserving required names, nesting, and types.
-    Include the requested main result, sources, honest status, uncertainty, and
-    change records in the contract's fields; add no invented score or runtime
-    trace. Distinguish missing materials, undecidable content, and execution
-    failure. Recheck the saved files rather than claiming success from intent.
+A missing optional element is not automatically a chapter defect. Mark a dimension `not_applicable` only with a substantive case-specific reason. Do not manufacture content to fill a generic matrix.
+
+Write the actual paragraphs, equations, tables, and captions requested. For each important claim, retain an exact chapter span that can be mapped to source evidence. Prefer a compact set of complete sentences or table rows as anchors over one mapping per word. Ensure that numerical claims, including versions, sample sizes, hyperparameters, metric values, repeat counts, and hardware quantities, occur inside mapped spans.
+
+When information required by the assignment is unavailable, use one explicit marker at the affected location or in an adjacent open-questions note:
+
+- `[MATERIAL GAP: precise missing item and needed source]`
+- `[AUTHOR CONFIRM: exact decision or value required]`
+- `[SOURCE CONFLICT: scoped alternatives and required resolution]`
+
+State both alternatives and their scopes for a conflict. Do not silently choose one. Explain why a same-named validation or testing value cannot replace a training value. Keep markers out of ordinary prose when no real gap exists.
+
+## 4. Create the chapter map
+
+Create `/app/work/q9/chapter-map.json` using the schema in `references/guide.md`. It links the final chapter to the reviewed ledger and, where necessary, direct source evidence.
+
+- `requirements` must consider all six dimensions and may add `case_specific` requirements. Each is `covered`, `gap`, or `not_applicable`.
+- `parameters` records declare name, value, nullable unit, nonempty scope, exact `chapter_quote`, rationale, and evidence.
+- `steps` records are consecutive and declare input, operation, output, and decision. If no decision applies, explain why rather than writing bare `N/A`.
+- `data_roles` records keep train, validation, and test purposes and conditions separate.
+- `gaps` registers every explicit chapter marker exactly once.
+- Every covered record has `evidence.candidate_ids` or `evidence.direct`. All candidate IDs used here must have `reviewed` status.
+
+Use direct evidence only for a fact actually present in an inventoried source but missed by the conservative extractor. Supply normalized relative source path, exact line range, form-feed page range when present, verbatim quote, quote SHA-256, and current file SHA-256. Direct evidence is not a way to bypass source review.
+
+## 5. Validate the final artifacts
+
+Validate the ledger after review:
+
+```bash
+python /skills/weekly-skill/scripts/methods_evidence.py validate \
+  --materials /app/work/q9/materials \
+  --output /app/work/q9/evidence
+```
+
+After the chapter, map, and current `result.json` exist, run:
+
+```bash
+python /skills/weekly-skill/scripts/chapter_audit.py \
+  --chapter /app/output/methods-experiments.md \
+  --map /app/work/q9/chapter-map.json \
+  --materials /app/work/q9/materials \
+  --evidence-dir /app/work/q9/evidence \
+  --case /input/case.json \
+  --result /app/output/result.json \
+  --output /app/output/chapter-audit.json
+```
+
+Use the actual contract-required chapter path in this command. The auditor checks exact unique chapter anchors, reviewed candidate or direct evidence, declared parameter and step records, data-role structure, registered gaps, numeric-token coverage, current source hashes, `case_id`, and original output-contract fields. Numbers in structural headings, ordered-list markers, and registered gap markers are excluded from numeric-claim scanning.
+
+Fix genuine errors in the source of truth, then rerun both validators. If evidence changed, rebuild and repeat review rather than preserving stale hashes. A disclosed gap may produce warnings without invalidating the mechanical audit; it must remain visible in the chapter and result uncertainty.
+
+## 6. Finalize without overstating validation
+
+Update `result.json` with actual artifact paths or content as required by the original contract, real source paths, concrete uncertainty, and actual changes. Use `success` only when the requested deliverables were produced and the declared contract is satisfied. If the chapter, evidence, or audit remains incomplete, preserve an honest partial status and the useful artifacts.
+
+A passing audit is not proof of scientific correctness, semantic completeness, prose quality, or benchmark score. Perform a final human-style read for logic, scope, terminology, redundancy, and task compliance. In particular, check that mapped step fields and rationales accurately describe their cited spans; mechanical checks cannot establish that semantic relationship.
