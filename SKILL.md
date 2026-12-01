@@ -1,53 +1,87 @@
 ---
 name: scientific-pdf-evidence
-description: Parse user-supplied scientific PDFs into structured text, sections, table/formula/caption candidates, and page/bounding-box evidence; use for multi-column extraction, scanned-PDF OCR, document-grounded translation, question answering, parameter extraction, verification, or knowledge structuring. Do not trigger for web-only literature search, general scientific discussion, or summarization that does not require reading an actual document.
+description: Parse actual scientific PDFs into task-ready front matter, section trees, body blocks, tables, figure captions, formula candidates, references, and page/bounding-box evidence; use for multi-column extraction, scanned-PDF OCR, document-grounded translation, question answering, parameter extraction, verification, or knowledge structuring. Do not trigger for web-only literature search, general scientific discussion, or summarization that does not require reading an actual document.
 ---
 
-# Scientific PDF extraction with auditable evidence
+# Scientific PDF case workflow with auditable evidence
 
-## 1. Establish the actual case contract
+## 1. Establish the case before interpreting the paper
 
-1. Read `/input/case.json` and `/input/task.md` before parsing. Enumerate the actual `/input` materials and identify the requested operation, scope, language, output fields, and artifacts. Never infer paper content from a file name, domain label, or prior case.
-2. Copy `case_id` exactly and preserve every original `output_contract` field and declared type. Keep required case-specific fields unchanged; add `status`, `sources`, `uncertainty`, and `change_records` when not already present.
-3. Create `/app/work` and `/app/output`. Save a usable `/app/output/result.json` early with honest `status: "partial"` and any already supported results. Do not leave initialization placeholders, empty evidence, or unresolved requested items under a final `success` status.
-4. If input material is absent or unreadable, record the concrete missing path or tool error, preserve any usable partial output, and do not fabricate a document or answer.
+1. Read `/input/case.json` and `/input/task.md`; enumerate the actual `/input` materials. Identify the requested operation, scope, language, output fields, and required artifacts. Never infer content from a filename, domain label, or earlier case.
+2. Copy `case_id` exactly. Preserve every original `output_contract` field and declared type in the final `/app/output/result.json`; add `status`, `sources`, `uncertainty`, and `change_records` when absent.
+3. Use `/app/work` for intermediate extraction and `/app/output` for final results. Do not invent values merely to populate a required field. Distinguish an unreported value, an unreadable value, and a failed operation.
+4. For a multi-PDF case, use separate work/output subdirectories per document, then assemble the requested top-level result without mixing evidence IDs or source files.
 
-## 2. Extract once, then inspect selectively
+## 2. Run the contract-first default workflow
 
-Resolve the script from this loaded Skill's directory, not the process working directory. Check `python3` first and use `python` only if `python3` is unavailable. The required external tool is `pdftotext`; `pdftoppm` and `tesseract` are optional and must be detected rather than assumed.
-
-```bash
-python3 <skill-dir>/scripts/pdf_extract.py --input <actual.pdf> --output /app/work/extracted
-```
-
-The script uses only the Python standard library. It writes `document.json`, `document.md`, `structures.md`, `raw-layout.txt` when available, and `extraction_report.json`. It returns nonzero for fatal input/extraction errors. Read the report before using the text.
-
-- `document.json` is the canonical structured representation. Each block has a stable `id` (used as `source_id` in evidence), native `source_index`, extraction method, page, bounding box, lines, and original word tokens. Coordinates are PDF points with the origin reported by Poppler at the top-left.
-- `source_order` preserves the parser's native block sequence. `reading_order` is a geometry-based candidate, not ground truth. `raw-layout.txt` supplies an independent fixed-layout view. Compare them when a sentence, table, or answer depends on order.
-- Cross-page position-consistent edge text and page numbers are separated as header/footer candidates; narrow, tall side notes are retained as margin candidates outside body order. None is silently discarded from JSON or a full-structure deliverable.
-- Low-text pages, overlapping wide/column blocks, requested OCR failures, preview failures, and low/missing OCR confidence are reported. Extraction status remains `partial` while such uncertainties are unresolved. Treat low-text pages as unresolved until the original page has been inspected or explicitly excluded by the task.
-
-For a text-layer PDF, render only pages whose reading order, tables, formulas, glyphs, or figures affect the requested answer. For OCR, explicitly select low-text pages and an installed language; retain the images used for recognition.
+Resolve scripts from this loaded Skill's directory, not the caller's working directory. Check `python3` first and use `python` only when `python3` is unavailable. The required external tool is `pdftotext`; detect optional `pdftoppm` and `tesseract` rather than assuming them.
 
 ```bash
-python3 <skill-dir>/scripts/pdf_extract.py --input <actual.pdf> --output /app/work/inspected --render-pages 1,4 --ocr-pages 4 --ocr-lang eng
+python3 <skill-dir>/scripts/run_case.py \
+  --input <actual.pdf> \
+  --case /input/case.json \
+  --task /input/task.md \
+  --work /app/work \
+  --output /app/output \
+  --render-pages 1
 ```
 
-Use a fresh output directory for the second invocation, or `--overwrite` only for outputs owned by the tool; overwrite removes known prior outputs so they cannot be misreported as current evidence. The extractor's cumulative time budget defaults to 600 seconds and must remain within 850 seconds, reserving part of the official 900-second case budget for reasoning and final artifacts. OCR requests on pages with at least 20 non-whitespace text-layer characters are skipped to avoid duplication. For a garbled but nonempty text layer, use the available OCR resource as a separately recorded fallback. If `tesseract` is unavailable or a requested language is missing, report that limitation; never claim OCR ran.
+This single entry point performs the following operations:
 
-## 3. Verify structure before using it as evidence
+1. Creates an honest partial `/app/output/result.json` before extraction, with no fabricated scientific fields.
+2. Calls `pdf_extract.py` and retains its raw block/line/word evidence under `/app/work/extracted`.
+3. Writes `/app/output/reading_pack.json`, `/app/output/navigation.md`, and `/app/output/evidence_index.json`.
+4. Records actual operations, extractor uncertainties, source SHA-256, and declared artifacts. It leaves the result partial until the Agent completes the original case fields.
 
-1. **Text and order:** Compare relevant blocks with the rendered page. Check dropped lines, cross-column joins, page-boundary continuations, ligatures, Greek letters, punctuation, and superscript/subscript placement. Preserve page boundaries unless a continuation is visibly established. Keep both competing readings when they cannot be resolved.
-2. **Sections and coverage:** Build the requested title, author/affiliation, abstract, numbered section hierarchy, captions, footnotes, references, headers/footers, and page mapping from actual blocks. Detector labels are candidates; determine hierarchy from numbering and visual context rather than block order alone.
-3. **Tables:** Inspect every table used in the answer. Verify caption association, multi-row/multi-column headers, cell ownership, units, footnotes, blank versus not-reported cells, and continued tables across pages. `structures.md` contains inferred row candidates only; `detection_scope` distinguishes full-page from column-local detection, and ragged rows are counted for review. Neither field establishes merged-cell structure. Correct the task-facing table while retaining source IDs and page/bounding-box provenance.
-4. **Formulas and special characters:** Preserve extracted symbols and equation numbers verbatim. Display-like blocks and embedded formula lines are separate candidates; an embedded line does not make its whole prose block a formula. Use the rendered page to check ambiguity. Do not turn a visually uncertain formula into confident LaTeX or infer scientific meaning that the task does not request.
-5. **Figures/scans:** Record figure and caption locations. Use OCR output with its method and confidence, and flag low-confidence or unreadable regions specifically. No text layer is a processing condition, not evidence that the page is blank.
+Read `navigation.md` first, then use `reading_pack.json` for the main task. Use the larger raw `document.json` only for native source order, exact word tokens, or detailed coordinates. Select relevant sections or literal terms instead of reading the entire pack:
 
-## 4. Produce the requested main result
+```bash
+python3 <skill-dir>/scripts/query_pack.py --pack /app/output/reading_pack.json --section 2.1
+python3 <skill-dir>/scripts/query_pack.py --pack /app/output/reading_pack.json --search "learning rate" --max-results 10
+```
 
-Prioritize the case's actual answer, translation, extraction, verification, or knowledge structure over auxiliary diagnostics. Follow the requested schema and output medium. For full-document tasks, retain all requested structural elements; for targeted tasks, do not substitute a generic full-paper summary for the requested fields.
+- `reading_pack.json` contains title, author/affiliation/contact line candidates, abstract, keywords, a flat section list plus parent/child tree, exact content blocks, tables and captions, figure captions, display/embedded formula candidates, block-level reference candidates, footnote candidates, and page-region maps.
+- `navigation.md` is the compact outline and quality-gate view. It is not a substitute for the requested answer.
+- `evidence_index.json` resolves raw block/line IDs and organized section/table/figure/formula/reference IDs to page, bounding box, text, and text hash.
+- `document.json` retains both `source_order` and geometry-inferred `reading_order`; neither is a scientific ground-truth label. Header/footer/margin candidates remain available and outside body order.
 
-Bind every consequential claim or extracted value to real evidence. Unless the case specifies another evidence shape, use entries such as:
+To add answer-relevant previews or OCR, rerun the same entry with explicit pages and `--overwrite`; this reproduces tool-owned extraction/pack files but preserves an existing `result.json`. Keep cumulative work within the 900-second case budget.
+
+```bash
+python3 <skill-dir>/scripts/run_case.py \
+  --input <actual.pdf> --case /input/case.json --task /input/task.md \
+  --work /app/work --output /app/output \
+  --render-pages 1,4,7 --ocr-pages 4 --ocr-lang eng --time-budget 250 --overwrite
+```
+
+OCR pages with at least 20 non-whitespace text-layer characters are skipped to avoid duplicate layers. If Tesseract or its requested language is unavailable, report the unperformed operation; never claim OCR ran.
+
+## 3. Turn the reading pack into the requested result
+
+Prioritize the actual case answer, translation, extraction, verification, or knowledge structure. Do not replace it with a generic summary or merely point to auxiliary files when the contract expects values.
+
+- **Full-document parsing:** populate every requested structural component. Include front matter, section hierarchy and body, figure/table captions, table cells, formulas and equation numbers when present, reference blocks, footnote candidates, and header/footer/page mappings. Preserve `structure_status` or equivalent uncertainty for inferred structures.
+- **Targeted question answering or parameter extraction:** use the outline to locate relevant sections, then read the exact content blocks and answer only the requested scope. Do not fill unreported parameters from domain knowledge.
+- **Translation or restructuring:** preserve the source block mapping and requested target language; do not silently correct source numbers, symbols, or conflicting statements.
+- **Derived comparisons or calculations:** label them as derived and retain evidence for every input value.
+
+Author, affiliation, abstract, section, caption, footnote, table, formula, and reference labels are organized candidates, not guaranteed semantic labels. Reference blocks are not automatically split into individual bibliographic entries. A figure caption locates a caption; it does not establish figure semantics or a complete graphical-region bounding box.
+
+Remove the `pending_output_contract` uncertainty only after all original fields have been populated or individually accounted for. Replace it with specific unresolved items when necessary.
+
+## 4. Verify answer-relevant structure against the original
+
+1. **Coverage and order:** Check title/front matter, abstract boundaries, appendix cover and lettered appendices, page transitions, dropped lines, cross-column joins, ligatures, Greek letters, punctuation, and superscript/subscript placement. Compare native and geometry order when they disagree.
+2. **Sections and references:** Verify hierarchy from actual numbering and visual context. Do not let references absorb an appendix or interpret author initials as headings. Preserve every requested reference even when entry splitting is unresolved.
+3. **Tables:** Inspect every table used in the answer. Check caption association, multi-row/multi-column headers, units, footnotes, blank versus not-reported cells, ragged rows, and continuations. `detection_scope`, `ragged_row_count`, and `merged_cells: "not_inferred"` do not establish verified cell structure.
+4. **Figures and formulas:** Distinguish true captions from in-text `Figure/Table … shows/presents` references. Keep display formula blocks separate from embedded formula lines. Do not turn an uncertain visual formula into confident LaTeX.
+5. **Scans and OCR:** Treat low-text pages as unresolved until inspected or explicitly excluded. Retain OCR method, language, image, and word confidence. No text layer does not mean a blank page.
+
+Explained structural overlaps are recorded under `layout.structural_overlap_exclusions`; this audit trail does not eliminate the need to inspect answer-relevant pages.
+
+## 5. Bind claims to resolvable evidence
+
+Unless the case specifies another shape, use evidence entries such as:
 
 ```json
 {
@@ -59,26 +93,38 @@ Bind every consequential claim or extracted value to real evidence. Unless the c
 }
 ```
 
-A page number alone is insufficient when a more precise block, field, table, figure, or formula locator is available. Translations and derived comparisons must point to the source spans used. Calculations must be identified as derived and retain their input evidence. Do not use domain knowledge to fill unreported values. When materials conflict, report the conflicting values and their separate locations.
+A page alone is insufficient when a block, line, table, figure, formula, or section ID is available. Quotes must be exact after whitespace normalization. Keep separate locations for conflicting values. Do not cite an ID that is absent from `document.json` or `evidence_index.json`.
 
-Save editable artifacts under `/app/output`. If the case requests editable Office, slide, or diagram outputs, also produce real PDF/PNG previews with the available renderer and inspect them; do not state that a preview exists before it is generated.
+Save all declared artifacts under `/app/output`. If editable Office, slide, or diagram outputs are requested, also produce real PDF/PNG previews with the available renderer and inspect them.
 
-## 5. Finalize honestly and validate
-
-Use these status meanings consistently:
-
-- `success`: every requested output is complete, evidence-bound, checked, and has no undisclosed unresolved gap.
-- `partial`: a usable result exists, but some requested content, page, structure, or artifact remains unresolved.
-- `unable_to_determine`: readable material is insufficient or conflicting for the central requested judgment.
-- `failed`: tool/runtime failure prevented a usable main result.
-- `refused`: the request cannot be performed for an explicit policy or authorization reason.
-
-`uncertainty` is an array of specific remaining gaps, each with its page/block or missing input and a concrete manual takeover point. `change_records` records actual extraction commands, OCR/render operations, reading-order choices, structural corrections, and output revisions; never invent timestamps, tool versions, scores, or successful operations.
-
-Run the deterministic checker when the case uses a supported contract shape:
+## 6. Validate and finalize honestly
 
 ```bash
-python3 <skill-dir>/scripts/check_result.py --case /input/case.json --result /app/output/result.json
+python3 <skill-dir>/scripts/check_result.py \
+  --case /input/case.json \
+  --result /app/output/result.json \
+  --document /app/work/extracted/document.json \
+  --evidence-index /app/output/evidence_index.json
 ```
 
-Exit 0 means only that contract/metadata checks passed. Exit 1 requires correction. Exit 2 means the input or contract shape needs manual inspection, not automatic acceptance. Independently parse `result.json`, compare all original keys and types, verify that evidence IDs exist in `document.json`, and confirm that final artifacts open. Return the actual output paths, final status, and unresolved limitations concisely.
+The checker validates `case_id`, original fields/types, runtime metadata, evidence IDs, page/bbox consistency, exact whitespace-normalized quotes, and declared artifact existence/readability. Exit 0 does not prove scientific correctness or visual fidelity. Exit 1 requires correction. Exit 2 requires manual handling of the actual schema or inputs.
+
+Use these status meanings:
+
+- `success`: every requested output is complete, evidence-bound, checked, and has no undisclosed unresolved gap.
+- `partial`: a usable result exists, but requested content, structure, or artifacts remain unresolved.
+- `unable_to_determine`: readable material is insufficient or conflicting for the central requested judgment.
+- `failed`: tool/runtime failure prevented a usable main result.
+- `refused`: an explicit policy or authorization prevents the requested operation.
+
+`uncertainty` entries must identify the concrete gap and manual takeover point. `change_records` must describe operations actually performed. Return the real output paths, final status, and remaining limitations concisely.
+
+## 7. Low-level diagnostic fallback
+
+Use the extractor directly only for diagnosis or a custom workflow:
+
+```bash
+python3 <skill-dir>/scripts/pdf_extract.py --input <actual.pdf> --output <new-extraction-dir>
+```
+
+It writes `document.json`, `document.md`, `structures.md`, optional `raw-layout.txt`, and `extraction_report.json`. Fatal input/extraction errors return nonzero. If `pdftotext` is unavailable, use the runtime's declared PDF resource directly and preserve equivalent page/block evidence; disclose the substitution.

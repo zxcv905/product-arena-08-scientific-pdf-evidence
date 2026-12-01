@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Check case_id, original output_contract fields/types, and required run metadata.
+"""Check contract fields, run metadata, source evidence, and declared artifacts.
 
 Usage: python3 scripts/check_result.py --case /input/case.json --result /app/output/result.json
+Optional evidence inputs: --document /app/work/extracted/document.json --evidence-index /app/output/evidence_index.json
 Exit 0: checks passed. Exit 1: validation errors. Exit 2: unreadable input or unsupported contract.
 This checker supplements, rather than replaces, scientific and visual verification.
 """
@@ -85,7 +86,105 @@ def matches_type(value, expected):
     return True
 
 
-def validate(case, result):
+def normalize_quote(text):
+    import re
+    return re.sub(r"\s+", " ", text or "").strip()
+
+
+def document_records(document):
+    records = {}
+    for page in document.get("pages", []):
+        for block in page.get("blocks", []):
+            records[block["id"]] = {"kind": "block", "page": block.get("page"), "bbox": block.get("bbox"),
+                                    "text": block.get("text", "")}
+            for line in block.get("lines", []):
+                records[line["id"]] = {"kind": "line", "page": block.get("page"), "bbox": line.get("bbox"),
+                                       "text": line.get("text", "")}
+        for table in page.get("table_candidates", []):
+            text = "\n".join("\t".join(cell.get("text", "") for cell in row.get("cells", []))
+                             for row in table.get("rows", []))
+            records[table["id"]] = {"kind": "table", "page": table.get("page"), "bbox": table.get("bbox"), "text": text}
+        for formula in page.get("formula_candidates", []):
+            records[formula["id"]] = {"kind": "embedded_formula", "page": formula.get("page"),
+                                      "bbox": formula.get("bbox"), "text": formula.get("text", "")}
+    return records
+
+
+def evidence_errors(value, records, path="$"):
+    errors = []
+    references = 0
+    if isinstance(value, list):
+        for index, item in enumerate(value):
+            nested_errors, nested_count = evidence_errors(item, records, f"{path}[{index}]")
+            errors.extend(nested_errors)
+            references += nested_count
+        return errors, references
+    if not isinstance(value, dict):
+        return errors, references
+    source_ids = []
+    if "source_id" in value:
+        if isinstance(value["source_id"], str) and value["source_id"]:
+            source_ids.append(value["source_id"])
+        else:
+            errors.append(f"{path}.source_id must be a nonempty string")
+    if "source_ids" in value:
+        if isinstance(value["source_ids"], list) and all(isinstance(item, str) and item for item in value["source_ids"]):
+            source_ids.extend(value["source_ids"])
+        else:
+            errors.append(f"{path}.source_ids must be an array of nonempty strings")
+    for source_id in dict.fromkeys(source_ids):
+        references += 1
+        record = records.get(source_id)
+        if record is None:
+            errors.append(f"{path}: unknown source_id {source_id!r}")
+            continue
+        if value.get("page") is not None and value.get("page") != record.get("page"):
+            errors.append(f"{path}: page {value.get('page')!r} does not match {source_id} page {record.get('page')!r}")
+        if value.get("bbox") is not None:
+            box = value["bbox"]
+            expected = record.get("bbox")
+            if (not isinstance(box, list) or len(box) != 4 or not isinstance(expected, list) or len(expected) != 4 or
+                    any(not isinstance(item, (int, float)) or isinstance(item, bool) for item in box) or
+                    any(abs(float(item) - float(other)) > 0.01 for item, other in zip(box, expected))):
+                errors.append(f"{path}: bbox does not match {source_id}")
+        if "quote" in value:
+            if not isinstance(value["quote"], str) or not normalize_quote(value["quote"]):
+                errors.append(f"{path}: quote must be a nonempty string")
+            elif normalize_quote(value["quote"]) not in normalize_quote(record.get("text", "")):
+                errors.append(f"{path}: quote is not an exact whitespace-normalized substring of {source_id}")
+    for key, item in value.items():
+        if key in ("source_id", "source_ids", "quote"):
+            continue
+        nested_errors, nested_count = evidence_errors(item, records, f"{path}.{key}")
+        errors.extend(nested_errors)
+        references += nested_count
+    return errors, references
+
+
+def artifact_errors(result, result_path):
+    artifacts = result.get("artifacts")
+    if not isinstance(artifacts, dict):
+        return []
+    errors = []
+    for name, location in artifacts.items():
+        if not isinstance(location, str) or not location:
+            errors.append(f"artifact {name!r} must have a nonempty path string")
+            continue
+        path = Path(location)
+        if not path.is_absolute():
+            path = result_path.parent / path
+        if not path.is_file():
+            errors.append(f"artifact {name!r} is not a readable file: {location}")
+        elif path.suffix.lower() == ".json":
+            try:
+                with path.open("r", encoding="utf-8-sig") as handle:
+                    json.load(handle)
+            except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+                errors.append(f"artifact {name!r} is not readable JSON: {exc}")
+    return errors
+
+
+def validate(case, result, records=None):
     errors = []
     warnings = []
     if "case_id" not in case:
@@ -123,20 +222,44 @@ def validate(case, result):
             warnings.append("success has an empty sources array; confirm that the task requires no document evidence")
         if result.get("uncertainty"):
             warnings.append("success has nonempty uncertainty; confirm that none is an unresolved requested-output gap")
-    return {"valid": not errors, "case_id": case["case_id"], "contract_field_count": len(fields),
-            "type_checked_fields": checked_types, "errors": errors, "warnings": warnings}
+    report = {"valid": not errors, "case_id": case["case_id"], "contract_field_count": len(fields),
+              "type_checked_fields": checked_types, "errors": errors, "warnings": warnings}
+    if records is not None:
+        evidence_failures, reference_count = evidence_errors(result, records)
+        report["errors"].extend(evidence_failures)
+        report["evidence_reference_count"] = reference_count
+        report["evidence_record_count"] = len(records)
+        if result.get("status") == "success" and reference_count == 0:
+            report["errors"].append("success with a document requires at least one resolvable source_id/source_ids reference")
+        report["valid"] = not report["errors"]
+    return report
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", required=True, type=Path)
     parser.add_argument("--result", required=True, type=Path)
+    parser.add_argument("--document", type=Path, help="Optional extracted document.json for evidence verification")
+    parser.add_argument("--evidence-index", type=Path, help="Optional evidence_index.json, including section/pack IDs")
     args = parser.parse_args(argv)
     try:
         case = load_json(args.case)
         result = load_json(args.result)
-        report = validate(case, result)
-    except ValueError as exc:
+        records = None
+        if args.document or args.evidence_index:
+            records = {}
+            if args.document:
+                records.update(document_records(load_json(args.document)))
+            if args.evidence_index:
+                index = load_json(args.evidence_index)
+                if not isinstance(index.get("records"), dict):
+                    raise ValueError("evidence index must contain an object-valued records field")
+                records.update(index["records"])
+        report = validate(case, result, records)
+        if records is not None:
+            report["errors"].extend(artifact_errors(result, args.result))
+            report["valid"] = not report["errors"]
+    except (ValueError, KeyError, TypeError) as exc:
         print(json.dumps({"valid": False, "errors": [str(exc)],
                           "action": "inspect the actual case/result schema and validate unsupported shapes manually"},
                          ensure_ascii=False, indent=2))

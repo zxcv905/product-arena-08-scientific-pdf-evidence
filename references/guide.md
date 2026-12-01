@@ -1,10 +1,10 @@
-# Usage, method, limits, and synthetic example
+# Case workflow, output schema, limits, and synthetic example
 
-## Dependencies and invocation
+## Dependencies and installation-free invocation
 
-The Skill has no Python package dependency. It requires Python 3 and Poppler `pdftotext` on `PATH`. Poppler `pdftoppm` is needed only for rendered page previews and the OCR workflow. Tesseract is needed only when OCR is explicitly requested; the requested language data must already be installed. No network service, private file, current-working-directory resource, or implicit installation is required.
+The Skill requires Python 3 and Poppler `pdftotext` on `PATH`. `pdftoppm` is needed for rendered previews and OCR images. Tesseract is needed only for explicitly requested OCR, with the requested language data already installed. Python code uses only the standard library. No network service, private file, implicit installation, or caller-working-directory resource is required.
 
-Check the actual runtime before use:
+Check the actual runtime when needed:
 
 ```bash
 command -v python3
@@ -14,91 +14,147 @@ command -v tesseract
 tesseract --list-langs
 ```
 
-If `python3` is unavailable, check `python`. If `pdftotext` is unavailable, use the runtime's declared PDF text resource directly and preserve equivalent page/block provenance. If an optional renderer or OCR tool is unavailable, keep the text-layer result and disclose the specific unperformed operation.
+Use `python` only if `python3` is unavailable. Invoke every script by its absolute path under the loaded Skill directory. `run_case.py` resolves the sibling extractor and checker logic relative to its own file.
 
-From any working directory, invoke the scripts by their absolute paths under the loaded Skill directory:
+## Default case invocation
 
 ```bash
-python3 <skill-dir>/scripts/pdf_extract.py \
+python3 <skill-dir>/scripts/run_case.py \
   --input /input/article.pdf \
-  --output /app/work/extracted \
-  --render-pages 1,3
-
-python3 <skill-dir>/scripts/check_result.py \
   --case /input/case.json \
-  --result /app/output/result.json
+  --task /input/task.md \
+  --work /app/work \
+  --output /app/output \
+  --render-pages 1
 ```
 
-Use a new extraction directory for an independent run. `--overwrite` removes the tool's known JSON/Markdown/text outputs and recognized `renders/page-NNNN.png` files before rerunning; unrelated files are retained, and an unrecognized render is refused rather than deleted. Input and output paths are explicit; scripts resolve no resource relative to the caller's working directory.
+The input PDF must be the actual case material; `article.pdf` is only an interface placeholder. The default extractor time budget is 600 seconds and can be set to 1–850 seconds with `--time-budget`. Reserve sufficient time within the official 900-second case budget for reasoning, visual verification, and final outputs.
 
-The cumulative extraction budget defaults to 600 seconds and is constrained to 1–850 seconds with `--time-budget`, leaving time for Agent reasoning and final outputs within the official 900-second case budget. Exhausting the budget produces a warning and an honest failed/partial report rather than silently continuing through unbounded page operations. Explicit OCR requests are skipped for pages already containing at least 20 non-whitespace text-layer characters to avoid duplicate layers; for an inadequate/garbled text layer, use the available OCR resource directly and disclose the separate operation.
+The entry point creates a partial `result.json` before extraction. It does not populate scientific fields with empty strings, zeroes, or guessed values. If extraction fails, it records `failed` and the actual error path. If an existing `result.json` is present, a rerun preserves it.
 
-## Outputs and method
+Use a fresh work directory for independent runs. `--overwrite` replaces only tool-owned extraction outputs, recognized `renders/page-NNNN.png`, and the three generated pack files. It preserves `result.json` and unrelated files; unrecognized render files are refused rather than deleted.
 
-- `document.json`: source file name and SHA-256, status, page dimensions, stable block IDs, native source order, geometry-inferred reading order, line/word text, bounding boxes, extraction methods, structural candidates, and word-level confidence for OCR tokens.
-- `document.md`: readable block text in the candidate reading order with page, source ID, bounding box, method, and candidate labels in adjacent comments.
-- `structures.md`: section, caption, display/embedded-formula, and table candidates. Embedded formula lines retain their source block and line IDs. Inferred table rows use HTML without implying that the first row is a header; detection scope and ragged-row counts are explicit.
-- `raw-layout.txt`: a secondary `pdftotext -layout` view, when that operation succeeds.
-- `renders/page-NNNN.png`: real rendered pages requested with `--render-pages` or used by OCR.
-- `extraction_report.json`: actual tools/version query results, operations, warnings, uncertainties, counts, low-text pages, and generated outputs.
+To inspect additional pages or request OCR:
 
-Poppler supplies the text layer and word coordinates. The script groups lines and blocks, separates cross-page position-consistent edge text/page numbers from body candidates, and retains narrow, tall side notes as margin candidates outside body reading order. It generates a conservative band-and-column reading-order candidate: wide blocks and full-page table candidates act as band separators, while single-column tables remain within their column. Native source order is retained for comparison. Geometry-based table detection aligns lines across separate blocks in full-page and per-column passes, allows ragged rows and internal one-cell labels, uses numeric evidence plus caption/column constraints, and suppresses candidates that mix independent columns. Captions are linked by horizontal overlap and vertical proximity. Formula detection distinguishes display-like blocks from embedded line candidates rather than relabeling an entire prose block. Merged cells and exact split-column semantics deliberately remain unresolved. OCR, when requested, uses Tesseract TSV word boxes transformed back into PDF coordinates.
+```bash
+python3 <skill-dir>/scripts/run_case.py \
+  --input /input/article.pdf --case /input/case.json --task /input/task.md \
+  --work /app/work --output /app/output \
+  --render-pages 1,3-5 --ocr-pages 4 --ocr-lang eng \
+  --time-budget 250 --overwrite
+```
 
-## Limits and self-check
+OCR requests on pages already containing at least 20 non-whitespace text-layer characters are skipped to prevent duplicate layers. For a garbled but nonempty text layer, use the available OCR resource as a separately recorded fallback and disclose the operation.
 
-The Skill does not guarantee correct reading order for every layout, complete mathematical LaTeX recovery, merged-cell inference, figure semantics, or OCR correctness. A candidate label is not a verified structure. Ragged table rows may preserve a complete line in one cell when the column split is ambiguous; caption linkage and such rows require visual review. Scanned pages, encrypted PDFs, malformed fonts, unusual page numbering, image-only tables, and overlapping wide/column blocks require the specific report or visual check described in `SKILL.md`.
+## Final outputs under `/app/output`
 
-Before finalizing a case:
+### `result.json`
 
-1. Compare every answer-relevant passage, table, and formula with its rendered source page.
-2. Confirm that no low-text page has been silently treated as blank.
-3. Follow each important answer to an existing `source_id`, page, locator, and exact short quotation.
-4. Check continued sentences and tables across pages without inventing a join.
-5. Parse `result.json`; compare `case_id`, every original contract key/type, status, sources, uncertainty, and change records with `/input/case.json` and `task.md`.
-6. Open all declared artifacts and any required previews. A successful contract check does not prove scientific correctness.
+Contains the exact `case_id`, `status`, `sources`, `uncertainty`, and `change_records`, plus generated artifact declarations. The Agent must populate every original `output_contract` field and update status/uncertainty before finalization. `pending_output_contract` is an explicit unfinished-work marker, not an answer.
+
+### `reading_pack.json`
+
+This is the primary task-facing structured representation:
+
+- `front_matter.title`: exact title block with source ID, page, and bounding box.
+- `front_matter.authors`, `affiliations`, `contacts`: line-level role candidates with line and block provenance.
+- `front_matter.abstract` and `keywords`: heading source and exact content blocks.
+- `sections`: numbered or unnumbered heading candidates, numeric/letter hierarchy levels, parent and child IDs, page range, heading evidence, and exact content blocks. Content kinds distinguish text, captions, table cells, formulas, and reference-block candidates.
+- `section_tree`: root section IDs; nested navigation is available through each section's `children` without duplicating content.
+- `tables`: extractor table candidates, rows/cells, source blocks, caption text, detection scope, ragged-row count, section assignment, and verification status.
+- `figures`: figure-caption candidates and caption locations. `location_kind: caption_bbox` deliberately does not claim a complete graphical-region box.
+- `formulas`: display-block and embedded-line candidates, source IDs, text, optional equation number, and section assignment.
+- `reference_blocks`: block-level bibliographic candidates. Multiple entries inside one block are not silently split.
+- `footnote_candidates`: conservative marker-and-bottom-position candidates.
+- `page_regions`: page dimensions, body order, header/footer/margin source IDs, and layout diagnostics.
+
+Every content item retains the exact extractor block text and `source_id`. Organized labels remain candidates; the structure status is not a scientific correctness guarantee.
+
+### `navigation.md`
+
+A compact outline of source hash, extraction status, front matter, section hierarchy, tables, figures, formulas, and extractor quality gates. Read it before the JSON pack to plan relevant-page inspection.
+
+### `evidence_index.json`
+
+A unified `records` map for blocks, lines, tables, formulas, sections, figure captions, and reference blocks. Each record provides kind, page, bounding box, text, and SHA-256 of the text; grouped records also retain member source IDs. It supports mechanical evidence validation and independent review.
+
+### Focused queries
+
+Avoid reading a large reading pack end to end when the task is targeted:
+
+```bash
+python3 <skill-dir>/scripts/query_pack.py --pack /app/output/reading_pack.json --section 2.1
+python3 <skill-dir>/scripts/query_pack.py --pack /app/output/reading_pack.json --search "learning rate" --max-results 10
+```
+
+`--section` accepts an exact section ID, exact number, or case-insensitive title substring and returns complete content blocks. `--search` is literal rather than a regular expression and returns matching front-matter, section, table, figure, and formula records with source IDs. Use `--output` to save a UTF-8 JSON result. No matches are a valid empty result; malformed input or an invalid result limit returns exit 2.
+
+## Intermediate evidence under `/app/work`
+
+- `case_contract.json`: actual case ID, input name, original output fields/specifications, and task/result paths.
+- `extracted/document.json`: canonical raw representation with native `source_order`, geometry `reading_order`, exact word tokens, coordinates, extraction methods, and structural candidates.
+- `extracted/document.md`: readable block sequence with adjacent source/bbox/method comments.
+- `extracted/structures.md`: section/caption/formula/table candidates and source-linked HTML table rows.
+- `extracted/raw-layout.txt`: secondary `pdftotext -layout` view when available.
+- `extracted/extraction_report.json`: actual tool detection, operations, warnings, uncertainties, counts, and outputs.
+- `extractor.stdout.txt` and `extractor.stderr.txt`: actual child-process output.
+
+Poppler supplies the text layer and coordinates. The extractor groups lines/blocks, separates repeated position-consistent edge text and page numbers, retains narrow/tall margin notes, and computes a band-and-column reading-order candidate. Full-page and per-column table passes align words by horizontal row geometry, permit ragged rows, require numeric/caption evidence, and suppress cross-column contamination. Display formula blocks and embedded formula lines remain distinct.
+
+The organizer recognizes split numeric and lettered appendix headings, appendix cover headings, and common in-text figure/table reference verbs. It assigns front matter and sections by the retained reading-order candidate. Explained front-matter or split-heading overlaps are stored in `layout.structural_overlap_exclusions`; unexplained overlaps remain extractor uncertainties.
+
+## Evidence and artifact checker
+
+```bash
+python3 <skill-dir>/scripts/check_result.py \
+  --case /input/case.json \
+  --result /app/output/result.json \
+  --document /app/work/extracted/document.json \
+  --evidence-index /app/output/evidence_index.json
+```
+
+The checker verifies original contract keys/types and runtime metadata. With document/index arguments it also recursively checks `source_id`/`source_ids`, page consistency, bounding boxes, exact whitespace-normalized quote containment, and declared artifact existence. JSON artifacts must parse. A document-backed `success` requires at least one resolvable evidence reference.
+
+Exit codes: 0 for passed mechanical checks, 1 for validation errors, and 2 for unreadable input or unsupported contract shapes requiring manual handling. None certifies scientific correctness, reading order, or visual fidelity.
+
+## Limits and required review
+
+The Skill does not guarantee arbitrary reading order, individual author-name segmentation, complete mathematical LaTeX, merged-cell recovery, multi-row header semantics, cross-page table merging, individual reference-entry splitting, figure semantics, or OCR correctness. Ragged rows may preserve a complete line in one cell when column splitting is ambiguous. Caption links, front-matter roles, appendix boundaries, footnotes, and formula candidates require task-level visual review when used in an answer.
+
+Before `success`, inspect every answer-relevant page/table/formula, confirm that no low-text page was treated as blank, resolve all evidence IDs, open all declared artifacts, and remove or replace the pending-contract uncertainty. Keep `partial` when any requested gap remains.
 
 ## Minimal synthetic interface example
 
-**Example only:** the following input and output illustrate the interface; they are not an official case, a benchmark result, or a measured score.
-
-Input: a one-page, text-layer PDF named `mini.pdf` containing the sentence `Alpha = 0.05.` in a block whose extracted bounding box is `[72, 90, 180, 104]`.
+**Example only:** this is not an official case, benchmark result, or measured score. Suppose `mini.pdf` has one page containing the title `Mini Paper` and the sentence `Alpha = 0.05.`, and `case.json` declares an object field named `parsed_document`.
 
 ```bash
-python3 <skill-dir>/scripts/pdf_extract.py --input mini.pdf --output extracted-mini
+python3 <skill-dir>/scripts/run_case.py \
+  --input mini.pdf --case case.json --work work-mini --output output-mini
 ```
 
-Illustrative `document.json` excerpt:
+An illustrative front-matter fragment is:
 
 ```json
 {
-  "schema_version": "1.0",
-  "status": "success",
-  "pages": [
-    {
-      "page": 1,
-      "blocks": [
-        {
-          "id": "p0001-b0001",
-          "method": "pdf_text_layer",
-          "bbox": [72.0, 90.0, 180.0, 104.0],
-          "text": "Alpha = 0.05."
-        }
-      ]
-    }
-  ]
+  "title": {
+    "source_id": "p0001-b0001",
+    "page": 1,
+    "bbox": [72.0, 90.0, 180.0, 104.0],
+    "text": "Mini Paper"
+  }
 }
 ```
 
-Illustrative evidence entry for a task asking for the alpha value:
+An illustrative evidence entry for the alpha value is:
 
 ```json
 {
-  "source_id": "p0001-b0001",
+  "source_id": "p0001-b0002",
   "page": 1,
-  "bbox": [72.0, 90.0, 180.0, 104.0],
+  "bbox": [72.0, 130.0, 180.0, 144.0],
   "locator": "synthetic sentence",
   "quote": "Alpha = 0.05."
 }
 ```
 
-The abbreviated example omits line/token arrays and other required case metadata for readability; actual runs must retain the complete generated structure and original case contract.
+Actual runs retain the complete generated schemas and original case contract; these abbreviated records only illustrate the interface.

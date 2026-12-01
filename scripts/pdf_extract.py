@@ -266,6 +266,22 @@ def column_sort(blocks, width, column_count):
     return ordered
 
 
+def structural_overlap_reason(page, first, second):
+    first_group = first.get("section_heading_group")
+    if first_group and first_group == second.get("section_heading_group"):
+        return "split_section_heading_group"
+    if page["page"] == 1:
+        heading_tops = [block["bbox"][1] for block in page["blocks"]
+                        if "section_heading" in block.get("candidates", [])]
+        if heading_tops:
+            first_heading = min(heading_tops)
+            pair = (first, second)
+            if (all(block["bbox"][3] <= first_heading for block in pair) and
+                    all(not block.get("candidates") for block in pair)):
+                return "front_matter_blocks_before_first_heading"
+    return None
+
+
 def geometry_reading_order(page):
     width = page["width"] or 1.0
     by_id = {block["id"]: block for block in page["blocks"]}
@@ -331,17 +347,46 @@ def geometry_reading_order(page):
                              [block["id"] for block in margins] +
                              [block["id"] for block in footers])
     crossings = []
+    explained_overlaps = []
     for narrow in regular:
         for wide in spanning:
             if min(narrow["bbox"][3], wide["bbox"][3]) - max(narrow["bbox"][1], wide["bbox"][1]) > 2.0:
-                crossings.append([narrow["id"], wide["id"]])
+                reason = structural_overlap_reason(page, narrow, wide)
+                if reason:
+                    explained_overlaps.append({"block_pair": [narrow["id"], wide["id"]], "reason": reason})
+                else:
+                    crossings.append([narrow["id"], wide["id"]])
+    page["layout"]["structural_overlap_exclusions"] = explained_overlaps
     return crossings
 
 
 SECTION_RE = re.compile(
     r"^(?:abstract|summary|keywords?|references|bibliography|acknowledg(?:e)?ments?|appendix|"
-    r"\d+(?:\.\d+)*\.?\s+[^\W\d_]\S*|[一二三四五六七八九十]+[、.]\s*\S+)", re.I)
-CAPTION_RE = re.compile(r"^(?:fig(?:ure)?\.?|table|图|表)\s*[A-Z]?\d+", re.I)
+    r"\d+(?:\.\d+)*\.?\s+[^\W\d_]\S*|(?-i:[A-Z])(?:\.\d+)+\.?\s+[^\W\d_]\S*|"
+    r"(?-i:[A-Z])\s+(?=(?-i:[A-Z][a-z]))[^\W\d_]\S*|[一二三四五六七八九十]+[、.]\s*\S+)", re.I)
+CAPTION_RE = re.compile(r"^(?P<kind>fig(?:ure)?\.?|table|图|表)\s*[A-Z]?\d+(?P<tail>.*)$", re.I | re.S)
+CAPTION_REFERENCE_VERBS = {
+    "presents", "present", "shows", "show", "illustrates", "illustrate", "summarizes", "summarize",
+    "reports", "report", "gives", "give", "provides", "provide", "depicts", "depict", "demonstrates",
+    "demonstrate", "compares", "compare", "contains", "contain", "displays", "display", "is", "are", "was", "were",
+}
+
+
+def caption_kind(text):
+    """Return figure/table for caption-like starts, rejecting common in-text references."""
+    match = CAPTION_RE.match((text or "").strip())
+    if not match:
+        return None
+    kind = "figure" if match.group("kind").lower().startswith(("fig", "图")) else "table"
+    tail = match.group("tail") or ""
+    if not tail.strip() or re.match(r"^\s*[:：.．]\s*", tail):
+        return kind
+    next_word = re.match(r"^\s*([A-Za-z]+)", tail)
+    if next_word and next_word.group(1).lower() in CAPTION_REFERENCE_VERBS:
+        return None
+    if re.match(r"^\s*(?:展示|给出|显示|呈现|报告|比较|总结|描述|说明|列出)", tail):
+        return None
+    return kind
 FORMULA_NUMBER_RE = re.compile(r"(?:\(|（)\d+(?:[.–-]\d+)*(?:\)|）)\s*$")
 
 
@@ -416,7 +461,7 @@ def nearby_table_caption(page, rows):
     for block in page["blocks"]:
         if block["region"] != "body" or "figure_or_table_caption" not in block["candidates"]:
             continue
-        if not re.match(r"^(?:table|表)\s*\d+", block["lines"][0]["text"].strip(), re.I):
+        if caption_kind(block["lines"][0]["text"]) != "table":
             continue
         horizontal_overlap = min(table_right, block["bbox"][2]) - max(table_left, block["bbox"][0])
         if horizontal_overlap <= 0:
@@ -586,13 +631,15 @@ def mark_split_section_headings(page):
         if len(number_block["lines"]) != 1:
             continue
         number_text = number_block["text"].strip()
-        if not re.fullmatch(r"\d+(?:\.\d+)*\.?", number_text):
+        if not re.fullmatch(r"(?:\d+(?:\.\d+)*|[A-Z](?:\.\d+)*)\.?", number_text):
             continue
         for title_block in body:
             if title_block is number_block or len(title_block["lines"]) > 2 or len(title_block["text"]) > 180:
                 continue
             title = title_block["text"].strip()
-            if not re.match(r"^[^\W\d_]", title, re.U) or CAPTION_RE.match(title):
+            if not re.match(r"^[^\W\d_]", title, re.U) or caption_kind(title):
+                continue
+            if re.fullmatch(r"[A-Z](?:\.\d+)*\.?", number_text) and len(re.findall(r"[A-Za-z]{2,}", title)) < 2:
                 continue
             vertical_overlap = min(number_block["bbox"][3], title_block["bbox"][3]) - max(number_block["bbox"][1], title_block["bbox"][1])
             horizontal_gap = title_block["bbox"][0] - number_block["bbox"][2]
@@ -615,9 +662,11 @@ def classify_structures(page):
         if block["region"] != "body":
             continue
         first_line = block["lines"][0]["text"].strip()
-        if len(block["lines"]) <= 2 and len(block["text"]) <= 180 and SECTION_RE.match(first_line):
+        appendix_title = (len(block["lines"]) <= 4 and len(block["text"]) <= 220 and
+                          bool(re.match(r"^appendix\b", first_line, re.I)))
+        if (len(block["lines"]) <= 2 and len(block["text"]) <= 180 and SECTION_RE.match(first_line)) or appendix_title:
             block["candidates"].append("section_heading")
-        is_caption = bool(CAPTION_RE.match(first_line))
+        is_caption = caption_kind(first_line) is not None
         if is_caption:
             block["candidates"].append("figure_or_table_caption")
         formula_lines = [] if is_caption else display_formula_lines(block)
