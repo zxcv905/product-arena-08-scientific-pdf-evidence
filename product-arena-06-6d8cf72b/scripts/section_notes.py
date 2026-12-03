@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Validate, search, and export section-aligned, evidence-backed paper notes.
+"""Draft, validate, search, and export section-aligned, evidence-backed notes.
 
 Standard library only. This program deliberately consumes an existing UTF-8 source
-text; it does not parse PDFs or infer printed page numbers.
+text; it does not parse PDFs or infer printed page numbers. Generated drafts are
+verbatim passage inventories with heuristic field labels, never final summaries.
 """
 
 from __future__ import annotations
@@ -51,6 +52,55 @@ UNIT_AFTER_RE = re.compile(
     r"mL|µL|μL|kg|mg|µg|μg|h|s|K|C|F|N|V|A|W|%)(?![A-Za-z])"
 )
 BLANK_LINE_RE = re.compile(r"(?:\r\n|\r|\n)[\t ]*(?:(?:\r\n|\r|\n)[\t ]*)+")
+RESEARCH_CUE_RE = re.compile(
+    r"\?|？|\b(?:we\s+(?:ask|investigate|examine)|research\s+question|"
+    r"aim(?:s|ed)?|objective|purpose|hypothes[ie]s|whether)\b|"
+    r"研究问题|研究目的|旨在|本文目的|假设|探讨",
+    re.IGNORECASE,
+)
+DATA_CUE_RE = re.compile(
+    r"\b(?:participants?|subjects?|samples?|specimens?|datasets?|cohorts?|"
+    r"corpus|corpora|we\s+(?:enrolled|collected))\b|"
+    r"数据集|样本|受试者|参与者|队列|语料",
+    re.IGNORECASE,
+)
+METHOD_CUE_RE = re.compile(
+    r"\b(?:methods?|methodology|procedures?|protocols?|measurements?|"
+    r"experiments?|algorithms?|we\s+used|were\s+measured|using)\b|"
+    r"方法|实验步骤|测量|采用|使用|算法",
+    re.IGNORECASE,
+)
+RESULT_CUE_RE = re.compile(
+    r"\b(?:results?|we\s+(?:found|observed)|showed|demonstrated|"
+    r"significant(?:ly)?|increased|decreased|outperformed|accuracy)\b|%|"
+    r"结果|表明|发现|显著|提高|降低|优于|准确率",
+    re.IGNORECASE,
+)
+CONCLUSION_CUE_RE = re.compile(
+    r"\b(?:conclusions?|we\s+conclude|in\s+summary|overall)\b|"
+    r"结论|综上|总之",
+    re.IGNORECASE,
+)
+NOT_REPORTED_CUE_RE = re.compile(
+    r"\b(?:not\s+(?:reported|specified|available|provided)|"
+    r"unknown|unclear|not\s+determined)\b|"
+    r"未报告|未说明|未提供|无法确定|尚不清楚|未知",
+    re.IGNORECASE,
+)
+LIMITATION_CUE_RE = re.compile(
+    r"\b(?:limitations?|limited\s+by|caveats?|may\s+not\s+generalize)\b|"
+    r"局限|限制|可能无法推广",
+    re.IGNORECASE,
+)
+METHOD_HEADING_RE = re.compile(r"method|materials?|experimental|方法|材料|实验", re.IGNORECASE)
+RESULT_HEADING_RE = re.compile(r"results?|findings?|结果|发现", re.IGNORECASE)
+CONCLUSION_HEADING_RE = re.compile(r"conclusions?|结论", re.IGNORECASE)
+INTRO_HEADING_RE = re.compile(r"introduction|background|abstract|引言|背景|摘要", re.IGNORECASE)
+SUCCESS_STATUS_RE = re.compile(r"^(?:success|complete|completed)$", re.IGNORECASE)
+DRAFT_REVIEWER_NOTE = (
+    "Draft passage candidate only: verify the field, scientific meaning, conditions, "
+    "and argument role against the quoted source before reuse."
+)
 
 
 class InputError(Exception):
@@ -97,7 +147,7 @@ def read_json(path: Path) -> tuple[dict[str, Any], str]:
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise InputError(f"invalid UTF-8 JSON in {path}: {exc}") from exc
     if not isinstance(value, dict):
-        raise InputError(f"notes package must be a JSON object: {path}")
+        raise InputError(f"JSON top level must be an object: {path}")
     return value, sha256_bytes(raw)
 
 
@@ -143,6 +193,419 @@ def paragraphs_with_offsets(text: str, base_offset: int) -> list[dict[str, Any]]
                 }
             )
     return blocks
+
+
+def read_utf8_document(path: Path) -> tuple[str, str]:
+    """Read a non-JSON UTF-8 input without changing its bytes."""
+    raw = path.read_bytes()
+    try:
+        return raw.decode("utf-8"), sha256_bytes(raw)
+    except UnicodeDecodeError as exc:
+        raise InputError(f"document is not valid UTF-8: {path}: {exc}") from exc
+
+
+def resolve_draft_outline(values: list[str], source_text: str) -> list[dict[str, Any]]:
+    """Resolve explicit section_id[@occurrence]=exact heading arguments."""
+    if not values:
+        raise InputError("draft requires at least one --heading SECTION_ID[@N]=EXACT_HEADING")
+    outline: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    seen_starts: set[int] = set()
+    previous_start = -1
+    for value in values:
+        if "=" not in value:
+            raise InputError(f"invalid --heading {value!r}; expected SECTION_ID[@N]=EXACT_HEADING")
+        left, heading = value.split("=", 1)
+        occurrence = 1
+        if "@" in left:
+            section_id, occurrence_text = left.rsplit("@", 1)
+            if not occurrence_text.isdigit() or int(occurrence_text) < 1:
+                raise InputError(f"invalid heading occurrence in {value!r}; N must be positive")
+            occurrence = int(occurrence_text)
+        else:
+            section_id = left
+        if not section_id or section_id != section_id.strip():
+            raise InputError(f"invalid empty or whitespace-padded section ID in {value!r}")
+        if not heading or heading != heading.strip():
+            raise InputError(f"heading must be nonempty exact text without edge whitespace: {value!r}")
+        if section_id in seen_ids:
+            raise InputError(f"duplicate draft section ID: {section_id!r}")
+        seen_ids.add(section_id)
+        positions = occurrences(source_text, heading)
+        if occurrence > len(positions):
+            raise InputError(
+                f"heading occurrence {occurrence} for {section_id!r} not found; "
+                f"found {len(positions)} exact occurrence(s)"
+            )
+        start = positions[occurrence - 1]
+        if start <= previous_start or start in seen_starts:
+            raise InputError("draft headings must identify distinct locations in source order")
+        previous_start = start
+        seen_starts.add(start)
+        outline.append(
+            {
+                "section_id": section_id,
+                "heading": heading,
+                "occurrence": occurrence,
+                "heading_start": start,
+                "body_start": start + len(heading),
+            }
+        )
+    for index, item in enumerate(outline):
+        item["section_end"] = (
+            outline[index + 1]["heading_start"]
+            if index + 1 < len(outline)
+            else len(source_text)
+        )
+    return outline
+
+
+def passage_candidates(block: dict[str, Any]) -> list[dict[str, Any]]:
+    """Split a paragraph only at real page boundaries, retaining exact offsets."""
+    candidates: list[dict[str, Any]] = []
+    cursor = 0
+    for piece in block["text"].split("\f"):
+        piece_start = cursor
+        cursor += len(piece) + 1
+        quote = piece.strip()
+        if not quote:
+            continue
+        leading = len(piece) - len(piece.lstrip())
+        candidates.append(
+            {
+                "quote": quote,
+                "start": block["start"] + piece_start + leading,
+                "paragraph": block["paragraph"],
+                "paragraph_text": block["text"],
+            }
+        )
+    return candidates
+
+
+def exact_number_spans(quote: str) -> list[str]:
+    """Retain every draft number and any adjacent unit recognized by validation."""
+    spans: list[str] = []
+    for match in NUMBER_RE.finditer(quote):
+        end = match.end()
+        unit_match = UNIT_AFTER_RE.match(quote[end:])
+        if unit_match:
+            end += unit_match.end()
+        span = quote[match.start() : end]
+        if span not in spans:
+            spans.append(span)
+    return spans
+
+
+def exact_condition_spans(quote: str) -> list[str]:
+    """Return cue-to-sentence-end source spans as conservative draft conditions."""
+    spans: list[str] = []
+    for match in CONDITION_CUE_RE.finditer(quote):
+        remainder = quote[match.end() :]
+        boundary = re.search(r"[.!?。！？](?:\s|$)|[\r\n]", remainder)
+        end = match.end() + (boundary.start() if boundary else len(remainder))
+        span = quote[match.start() : end].strip()
+        if span and span not in spans:
+            spans.append(span)
+    if not spans and CONDITION_CUE_RE.search(quote):
+        spans.append(quote)
+    return spans
+
+
+def classify_passage(heading: str, quote: str) -> str:
+    """Assign a reviewable heuristic field without inventing source content."""
+    if NOT_REPORTED_CUE_RE.search(quote):
+        return "unresolved_not_reported"
+    if LIMITATION_HEADING_RE.search(heading) or LIMITATION_CUE_RE.search(quote):
+        return "limitation"
+    if CONCLUSION_HEADING_RE.search(heading):
+        return "conclusion"
+    if METHOD_HEADING_RE.search(heading):
+        return "data_sample" if DATA_CUE_RE.search(quote) else "methods_conditions"
+    if RESULT_HEADING_RE.search(heading):
+        return "key_result"
+    if INTRO_HEADING_RE.search(heading) and RESEARCH_CUE_RE.search(quote):
+        return "research_question"
+    if RESEARCH_CUE_RE.search(quote):
+        return "research_question"
+    if DATA_CUE_RE.search(quote):
+        return "data_sample"
+    if METHOD_CUE_RE.search(quote):
+        return "methods_conditions"
+    if RESULT_CUE_RE.search(quote):
+        return "key_result"
+    if CONCLUSION_CUE_RE.search(quote):
+        return "conclusion"
+    return "context"
+
+
+def draft_note(
+    source_text: str,
+    outline: dict[str, Any],
+    candidate: dict[str, Any],
+    section_index: int,
+    candidate_index: int,
+    first_note: bool,
+) -> dict[str, Any]:
+    """Create one verbatim, exactly located draft note."""
+    quote = candidate["quote"]
+    body = source_text[outline["body_start"] : outline["section_end"]]
+    relative_start = candidate["start"] - outline["body_start"]
+    positions = occurrences(body, quote)
+    if relative_start not in positions:
+        raise InputError("internal draft offset did not resolve to an exact section quote")
+    page = source_text.count("\f", 0, candidate["start"]) + 1
+    detected = FIGURE_TABLE_RE.search(candidate["paragraph_text"])
+    field = classify_passage(outline["heading"], quote)
+    return {
+        "id": f"draft-s{section_index}-p{candidate['paragraph']}-c{candidate_index}",
+        "field": field,
+        "claim_key": (
+            f"draft:{outline['section_id']}:{candidate['paragraph']}:"
+            f"{candidate_index}:{sha256_text(quote)[:12]}"
+        ),
+        "author_claim": quote,
+        "reviewer_synthesis": DRAFT_REVIEWER_NOTE if first_note else "",
+        "numbers": exact_number_spans(quote),
+        "conditions": (
+            exact_condition_spans(quote)
+            if field in {"key_result", "methods_conditions"}
+            else []
+        ),
+        "limitations": [quote] if field == "limitation" else [],
+        "not_reported": [quote] if field == "unresolved_not_reported" else [],
+        "evidence": {
+            "quote": quote,
+            "section_id": outline["section_id"],
+            "section_heading": outline["heading"],
+            "paragraph": candidate["paragraph"],
+            "quote_occurrence": positions.index(relative_start) + 1,
+            "page": page if "\f" in source_text else None,
+            "form_feed_index": page - 1 if "\f" in source_text else None,
+            "figure_table": detected.group(0).rstrip(".") if detected else None,
+            "quote_sha256": sha256_text(quote),
+        },
+    }
+
+
+def output_contract_specs(case: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """Read common field-list, JSON-schema, and direct-map output contracts."""
+    contract = case.get("output_contract")
+    if isinstance(contract, dict) and "fields" in contract:
+        contract = contract["fields"]
+    elif isinstance(contract, dict) and isinstance(contract.get("properties"), dict):
+        contract = contract["properties"]
+    elif isinstance(contract, dict) and "required" in contract and len(contract) <= 6:
+        contract = contract["required"]
+    elif isinstance(contract, dict):
+        contract = {
+            key: value
+            for key, value in contract.items()
+            if key not in {"$schema", "type", "additionalProperties"}
+        }
+    items: list[tuple[Any, Any]]
+    if isinstance(contract, list):
+        items = [(item, item) for item in contract]
+    elif isinstance(contract, dict):
+        items = list(contract.items())
+    else:
+        raise InputError(
+            "case output_contract must be a field list, field map, or JSON schema with properties"
+        )
+    result: list[tuple[str, dict[str, Any]]] = []
+    seen: set[str] = set()
+    for key, value in items:
+        spec = value if isinstance(value, dict) else {}
+        if isinstance(key, dict):
+            field = next(
+                (key.get(name) for name in ("name", "key", "field") if key.get(name)),
+                None,
+            )
+        else:
+            field = key
+        if not nonempty_string(field):
+            raise InputError("every output_contract field needs a nonempty string name")
+        if field in seen:
+            raise InputError(f"duplicate output_contract field: {field!r}")
+        seen.add(field)
+        result.append((field, spec))
+    if not result:
+        raise InputError("case output_contract contains no fields")
+    return result
+
+
+def contract_type(spec: dict[str, Any]) -> str | None:
+    value = spec.get("type")
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return next((item for item in value if item != "null" and isinstance(item, str)), None)
+    return None
+
+
+def initial_result_fields(
+    fields: list[tuple[str, dict[str, Any]]],
+    case_id: str,
+    source_id: str,
+    source_hash: str,
+    extraction_status: str,
+) -> dict[str, Any]:
+    """Initialize every contract key with explicit partial, non-answer values."""
+    uncertainties = [
+        "Machine-generated draft only: passage selection and field labels require full human/agent review.",
+        "The requested task answers and scientific synthesis have not yet been completed.",
+        f"Source extraction is declared {extraction_status}; completeness and reading order remain review items.",
+    ]
+    changes = [{"change": "Created a partial verbatim section-passage draft; no final answer is asserted."}]
+    source_object = {"source_id": source_id, "text_sha256": source_hash}
+    result: dict[str, Any] = {}
+    for field, spec in fields:
+        kind = contract_type(spec)
+        if field == "case_id":
+            value: Any = case_id
+        elif field == "status":
+            value = "partial"
+        elif field == "sources":
+            if kind == "string":
+                value = source_id
+            elif kind == "object":
+                value = source_object
+            else:
+                item_spec = spec.get("items") if isinstance(spec.get("items"), dict) else {}
+                value = [source_object if contract_type(item_spec) == "object" else source_id]
+        elif field == "uncertainty":
+            value = "\n".join(uncertainties) if kind == "string" else uncertainties
+        elif field == "change_records":
+            value = changes
+        elif field in {"result", "answer"}:
+            if kind == "string":
+                value = ""
+            elif kind == "array":
+                value = []
+            else:
+                value = {
+                    "status": "partial",
+                    "answer": None,
+                    "message": "Draft notes only; answer the actual task after evidence review.",
+                }
+        elif kind == "array":
+            value = []
+        elif kind == "object":
+            value = {}
+        elif kind == "string":
+            value = ""
+        else:
+            value = None
+        result[field] = value
+    if "case_id" not in result:
+        result["case_id"] = case_id
+    return result
+
+
+def build_draft_package(
+    source_text: str,
+    source_hash: str,
+    case: dict[str, Any],
+    case_hash: str,
+    task_text: str,
+    task_hash: str,
+    args: argparse.Namespace,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build a partial package covering every passage under supplied real headings."""
+    case_id = case.get("case_id")
+    if not nonempty_string(case_id):
+        raise InputError("actual case.json requires a nonempty string case_id")
+    fields = output_contract_specs(case)
+    outline = resolve_draft_outline(args.heading, source_text)
+    source_id = args.source_id or f"{case_id}-source"
+    title = args.title or case.get("paper_title") or "Paper title not yet verified"
+    result = initial_result_fields(
+        fields, case_id, source_id, source_hash, args.extraction_status
+    )
+    uncertainties = result.get("uncertainty")
+    if isinstance(uncertainties, list) and source_text[: outline[0]["heading_start"]].strip():
+        uncertainties.append("Nonempty source text before the first declared heading is not yet outlined.")
+    sections: list[dict[str, Any]] = []
+    note_total = 0
+    for section_index, item in enumerate(outline, 1):
+        body = source_text[item["body_start"] : item["section_end"]]
+        notes: list[dict[str, Any]] = []
+        for block in paragraphs_with_offsets(body, item["body_start"]):
+            for candidate in passage_candidates(block):
+                candidate_index = len(notes) + 1
+                notes.append(
+                    draft_note(
+                        source_text,
+                        item,
+                        candidate,
+                        section_index,
+                        candidate_index,
+                        first_note=note_total == 0,
+                    )
+                )
+                note_total += 1
+        previous_heading = outline[section_index - 2]["heading"] if section_index > 1 else None
+        sections.append(
+            {
+                "section_id": item["section_id"],
+                "status": "partial",
+                "summary": (
+                    f"Draft inventory of {len(notes)} exact source passage(s) under "
+                    f"{item['heading']!r}; section synthesis is pending."
+                ),
+                "connection_from_previous": (
+                    ""
+                    if previous_heading is None
+                    else f"Source-order draft follows {previous_heading!r}; argument connection is pending review."
+                ),
+                "coverage_note": (
+                    "Every blank-line-delimited passage candidate is retained, but section summary, "
+                    "field labels, argument flow, and scientific completeness require review."
+                ),
+                "notes": notes,
+            }
+        )
+    warnings = [
+        "Machine-generated partial draft: verbatim passage coverage is not a substitute for scientific synthesis.",
+        "Requested sections default to every supplied outline heading; compare them with the actual task and correct omissions explicitly.",
+    ]
+    if source_text[: outline[0]["heading_start"]].strip():
+        warnings.append("Nonempty pre-heading source text requires review and is not represented by an outline section.")
+    changes = [{"change": "Generated partial notes from actual case, task, source text, and explicit real headings."}]
+    package = {
+        "schema_version": SCHEMA_VERSION,
+        "case_id": case_id,
+        "source": {
+            "source_id": source_id,
+            "title": title,
+            "text_sha256": source_hash,
+            "extraction_status": args.extraction_status,
+            "extraction_warnings": list(args.extraction_warning or []),
+            "outline": [
+                {
+                    "section_id": item["section_id"],
+                    "heading": item["heading"],
+                    "occurrence": item["occurrence"],
+                }
+                for item in outline
+            ],
+        },
+        "task": {
+            "requested_sections": [item["section_id"] for item in outline],
+            "required_fields": list(CORE_FIELDS),
+            "output_contract_fields": [field for field, _ in fields],
+            "case_json_sha256": case_hash,
+            "task_md_sha256": task_hash,
+            "task_text": task_text,
+        },
+        "result_fields": result,
+        "sections": sections,
+        "terms": [],
+        "contradictions": [],
+        "not_reported": [],
+        "warnings": warnings,
+        "change_records": changes,
+    }
+    return package, result
 
 
 class Validator:
@@ -265,6 +728,7 @@ class Validator:
             for item in self.outline
         ]
         coverage_matrix, field_coverage = self.build_coverage()
+        self.validate_success_claim(source, coverage_matrix)
         self.errors.sort(key=lambda x: (x["path"], x["code"], x["message"]))
         self.warnings.sort(key=lambda x: (x["path"], x["code"], x["message"]))
         status = (
@@ -411,13 +875,23 @@ class Validator:
                 f"$.result_fields.{key}",
                 "field is retained but not declared in output_contract_fields",
             )
-        if "case_id" in result_fields and result_fields["case_id"] != self.package.get(
-            "case_id"
-        ):
+        if "case_id" not in result_fields:
+            self.error(
+                "MISSING_RESULT_CASE_ID",
+                "$.result_fields.case_id",
+                "the actual result object must always retain case_id",
+            )
+        elif result_fields["case_id"] != self.package.get("case_id"):
             self.error(
                 "CASE_ID_MISMATCH",
                 "$.result_fields.case_id",
                 "must equal the package case_id",
+            )
+        if "sources" in declared and not result_fields.get("sources"):
+            self.error(
+                "EMPTY_DECLARED_SOURCES",
+                "$.result_fields.sources",
+                "a declared sources field must identify the supplied material, including for partial results",
             )
 
     def build_outline(self, value: Any) -> None:
@@ -489,6 +963,13 @@ class Validator:
             self.outline.append(record)
             self.outline_by_id[section_id] = record
         valid = [item for item in self.outline if "heading_start" in item]
+        if valid and self.text[: valid[0]["heading_start"]].strip():
+            prefix = self.text[: valid[0]["heading_start"]]
+            self.warning(
+                "UNOUTLINED_PREFIX",
+                "$.source.outline",
+                f"nonempty source prefix of {len(prefix)} character(s) precedes the first declared heading; review title/abstract/metadata coverage",
+            )
         for index, item in enumerate(valid):
             item["section_end"] = (
                 valid[index + 1]["heading_start"]
@@ -1164,6 +1645,35 @@ class Validator:
                     "describe the change",
                 )
 
+    def validate_success_claim(
+        self, source: dict[str, Any], coverage_matrix: list[dict[str, Any]]
+    ) -> None:
+        """Prevent a partial extraction/requested section from being labelled success."""
+        result = self.package.get("result_fields")
+        if not isinstance(result, dict):
+            return
+        status = result.get("status")
+        if not isinstance(status, str) or not SUCCESS_STATUS_RE.fullmatch(status.strip()):
+            return
+        if source.get("extraction_status") != "complete":
+            self.error(
+                "SUCCESS_WITH_PARTIAL_EXTRACTION",
+                "$.result_fields.status",
+                "success requires extraction_status='complete'; retain partial status and limits otherwise",
+            )
+        incomplete = [
+            row["section_id"]
+            for row in coverage_matrix
+            if row["requested"] and row["status"] != "covered"
+        ]
+        if incomplete:
+            self.error(
+                "SUCCESS_WITH_PARTIAL_SECTION",
+                "$.result_fields.status",
+                "success requires every requested section to be covered; incomplete: "
+                + ", ".join(incomplete),
+            )
+
     def build_coverage(self) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         matrix: list[dict[str, Any]] = []
         records_by_id = {
@@ -1174,6 +1684,38 @@ class Validator:
             record = records_by_id.get(section_id)
             section = record["section"] if record else {}
             fields = list(dict.fromkeys(record["fields"] if record else []))
+            paragraphs = (
+                paragraphs_with_offsets(
+                    self.text[outline["body_start"] : outline["section_end"]],
+                    outline["body_start"],
+                )
+                if "body_start" in outline and "section_end" in outline
+                else []
+            )
+            noted_paragraphs: set[int] = set()
+            for note_record in self.notes:
+                if note_record["section_id"] != section_id:
+                    continue
+                if "body_start" not in outline or "section_end" not in outline:
+                    continue
+                evidence = note_record["note"].get("evidence")
+                if not isinstance(evidence, dict) or not isinstance(evidence.get("quote"), str):
+                    continue
+                quote = evidence["quote"]
+                occurrence = evidence.get("quote_occurrence")
+                if not isinstance(occurrence, int) or isinstance(occurrence, bool) or occurrence < 1:
+                    continue
+                body = self.text[outline["body_start"] : outline["section_end"]]
+                positions = occurrences(body, quote)
+                if occurrence > len(positions):
+                    continue
+                start = outline["body_start"] + positions[occurrence - 1]
+                end = start + len(quote)
+                for block in paragraphs:
+                    if block["start"] <= start and end <= block["end"]:
+                        noted_paragraphs.add(block["paragraph"])
+                        break
+            paragraph_numbers = {block["paragraph"] for block in paragraphs}
             matrix.append(
                 {
                     "order": outline["order"],
@@ -1182,6 +1724,9 @@ class Validator:
                     "requested": section_id in self.requested,
                     "status": section.get("status"),
                     "note_count": record["note_count"] if record else 0,
+                    "source_paragraphs": len(paragraphs),
+                    "paragraphs_with_evidence": sorted(noted_paragraphs),
+                    "paragraphs_without_evidence": sorted(paragraph_numbers - noted_paragraphs),
                     "fields": fields,
                     "coverage_note": section.get("coverage_note"),
                     "heading_start_offset": outline.get("heading_start"),
@@ -1285,13 +1830,13 @@ def render_markdown(package: dict[str, Any], report: dict[str, Any]) -> str:
             "",
             "## Source and coverage matrix",
             "",
-            "| Order | Section ID | Source heading | Source offsets | Requested | Status | Notes | Fields |",
-            "|---:|---|---|---|---|---|---:|---|",
+            "| Order | Section ID | Source heading | Source offsets | Requested | Status | Notes | Evidence paragraphs | Fields |",
+            "|---:|---|---|---|---|---|---:|---|---|",
         ]
     )
     for row in report["coverage_matrix"]:
         lines.append(
-            "| {order} | `{section_id}` | {heading} | {start}–{end} | {requested} | {status} | {count} | {fields} |".format(
+            "| {order} | `{section_id}` | {heading} | {start}–{end} | {requested} | {status} | {count} | {paragraphs} | {fields} |".format(
                 order=row["order"],
                 section_id=inline(row["section_id"]),
                 heading=inline(row["heading"]),
@@ -1300,6 +1845,7 @@ def render_markdown(package: dict[str, Any], report: dict[str, Any]) -> str:
                 requested="yes" if row["requested"] else "no",
                 status=inline(row["status"]),
                 count=row["note_count"],
+                paragraphs=f"{len(row['paragraphs_with_evidence'])}/{row['source_paragraphs']} (without evidence: {row['paragraphs_without_evidence']})",
                 fields=inline(", ".join(row["fields"])),
             )
         )
@@ -1420,6 +1966,7 @@ def search_results(
     package: dict[str, Any], validator: Validator, args: argparse.Namespace
 ) -> list[dict[str, Any]]:
     query = args.query.casefold()
+    query_terms = args.query.casefold().split() if args.query_mode == "all_terms" else []
     fields = set(args.field or [])
     sections = set(args.section or [])
     requested_terms = {normalized(x) for x in (args.term or [])}
@@ -1443,27 +1990,38 @@ def search_results(
             )
             if not terms_match:
                 continue
+        evidence = note.get("evidence") if isinstance(note.get("evidence"), dict) else {}
         haystacks: dict[str, str] = {
             "id": str(note_id),
             "field": str(note.get("field", "")),
             "claim_key": str(note.get("claim_key", "")),
             "author_claim": str(note.get("author_claim", "")),
             "reviewer_synthesis": str(note.get("reviewer_synthesis", "")),
-            "numbers": "\n".join(note.get("numbers", [])),
-            "conditions": "\n".join(note.get("conditions", [])),
-            "limitations": "\n".join(note.get("limitations", [])),
-            "not_reported": "\n".join(note.get("not_reported", [])),
+            "numbers": "\n".join(display_list(note.get("numbers"))),
+            "conditions": "\n".join(display_list(note.get("conditions"))),
+            "limitations": "\n".join(display_list(note.get("limitations"))),
+            "not_reported": "\n".join(display_list(note.get("not_reported"))),
             "section": record["section_heading"],
-            "evidence_quote": str((note.get("evidence") or {}).get("quote", "")),
+            "evidence_quote": str(evidence.get("quote", "")),
             "terms": "\n".join(sorted(labels)),
         }
-        matched_on = (
-            sorted(key for key, value in haystacks.items() if query in value.casefold())
-            if query
-            else []
-        )
-        if query and not matched_on:
-            continue
+        if query_terms:
+            combined = "\n".join(haystacks.values()).casefold()
+            if not all(term in combined for term in query_terms):
+                continue
+            matched_on = sorted(
+                key
+                for key, value in haystacks.items()
+                if any(term in value.casefold() for term in query_terms)
+            )
+        else:
+            matched_on = (
+                sorted(key for key, value in haystacks.items() if query in value.casefold())
+                if query
+                else []
+            )
+            if query and not matched_on:
+                continue
         results.append(
             {
                 "section_id": record["section_id"],
@@ -1501,7 +2059,7 @@ def ensure_distinct_paths(source: Path, package: Path, output: Path) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="section_notes.py",
-        description="Validate, search, or export section-aligned evidence notes from existing UTF-8 text.",
+        description="Draft, validate, search, or export section-aligned evidence notes from existing UTF-8 text.",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -1510,18 +2068,94 @@ def build_parser() -> argparse.ArgumentParser:
         subparser.add_argument("--notes-package", required=True, type=Path)
         subparser.add_argument("--output", required=True, type=Path)
 
+    draft = subparsers.add_parser(
+        "draft", help="write a partial verbatim section-passage package and original-contract result"
+    )
+    draft.add_argument("--source-text", required=True, type=Path)
+    draft.add_argument("--case-json", required=True, type=Path)
+    draft.add_argument("--task-md", required=True, type=Path)
+    draft.add_argument("--output", required=True, type=Path, help="new notes.json; never overwritten")
+    draft.add_argument("--result-output", required=True, type=Path, help="new result.json; never overwritten")
+    draft.add_argument(
+        "--heading",
+        action="append",
+        required=True,
+        metavar="SECTION_ID[@N]=EXACT_HEADING",
+        help="real heading in source order; repeatable; @N selects an exact occurrence",
+    )
+    draft.add_argument("--source-id", help="stable source identifier; default derives from case_id")
+    draft.add_argument("--title", help="verified paper title; otherwise explicitly marked unverified")
+    draft.add_argument(
+        "--extraction-status",
+        choices=sorted(EXTRACTION_STATUSES - {"failed"}),
+        default="partial",
+        help="default partial; choose complete only after source inspection",
+    )
+    draft.add_argument("--extraction-warning", action="append", help="honest extraction boundary; repeatable")
+
     common(subparsers.add_parser("validate", help="write a validation and coverage report"))
     common(subparsers.add_parser("export", help="write readable Markdown notes"))
     search = subparsers.add_parser("search", help="write deterministic filtered note results as JSON")
     common(search)
-    search.add_argument("--query", default="", help="literal case-insensitive substring; empty matches all")
+    search.add_argument("--query", default="", help="case-insensitive query; empty matches all")
+    search.add_argument(
+        "--query-mode",
+        choices=("literal", "all_terms"),
+        default="literal",
+        help="literal substring (default) or ANDed whitespace-delimited terms across each note",
+    )
+    search.add_argument(
+        "--allow-invalid",
+        action="store_true",
+        help="return explicitly draft-only matches from an invalid partial package; command still exits 1",
+    )
     search.add_argument("--field", action="append", choices=ALLOWED_FIELDS)
     search.add_argument("--section", action="append", help="source outline section_id; repeatable")
     search.add_argument("--term", action="append", help="exact normalized canonical term or alias; repeatable")
     return parser
 
 
+def run_draft(args: argparse.Namespace) -> int:
+    """Write and read back a new partial draft without overwriting human work."""
+    named_paths = {
+        "--source-text": args.source_text,
+        "--case-json": args.case_json,
+        "--task-md": args.task_md,
+        "--output": args.output,
+        "--result-output": args.result_output,
+    }
+    resolved = [os.path.normcase(str(path.resolve())) for path in named_paths.values()]
+    if len(set(resolved)) != len(resolved):
+        raise InputError("all draft input and output paths must be distinct files")
+    for name, path in (("--output", args.output), ("--result-output", args.result_output)):
+        if path.exists():
+            raise InputError(f"refusing to overwrite existing draft output {name}: {path}")
+    source_text, source_hash, source_bytes = read_source(args.source_text)
+    case, case_hash = read_json(args.case_json)
+    task_text, task_hash = read_utf8_document(args.task_md)
+    package, result = build_draft_package(
+        source_text, source_hash, case, case_hash, task_text, task_hash, args
+    )
+    write_json(args.output, package)
+    write_json(args.result_output, result)
+    package, package_hash = read_json(args.output)
+    result_readback, _ = read_json(args.result_output)
+    if result_readback != package.get("result_fields"):
+        raise InputError("result.json readback differs from notes.json result_fields")
+    report = Validator(
+        package, source_text, source_hash, source_bytes, package_hash
+    ).validate()
+    print(
+        f"draft: {report['status']}; result=partial; "
+        f"{len(report['errors'])} error(s), {len(report['warnings'])} warning(s); "
+        f"output={args.output.resolve()}; result_output={args.result_output.resolve()}"
+    )
+    return 0 if report["valid"] else 1
+
+
 def run(args: argparse.Namespace) -> int:
+    if args.command == "draft":
+        return run_draft(args)
     ensure_distinct_paths(args.source_text, args.notes_package, args.output)
     source_text, source_hash, source_bytes = read_source(args.source_text)
     package, package_hash = read_json(args.notes_package)
@@ -1534,7 +2168,11 @@ def run(args: argparse.Namespace) -> int:
     elif args.command == "export":
         write_output(args.output, render_markdown(package, report))
     elif args.command == "search":
-        results = search_results(package, validator, args) if report["valid"] else []
+        results = (
+            search_results(package, validator, args)
+            if report["valid"] or args.allow_invalid
+            else []
+        )
         write_json(
             args.output,
             {
@@ -1544,6 +2182,10 @@ def run(args: argparse.Namespace) -> int:
                 "source_sha256": source_hash,
                 "notes_package_sha256": package_hash,
                 "query": args.query,
+                "query_mode": args.query_mode,
+                "query_terms": args.query.casefold().split() if args.query_mode == "all_terms" else [],
+                "results_validated": report["valid"],
+                "draft_only": not report["valid"],
                 "filters": {
                     "field": args.field or [],
                     "section": args.section or [],

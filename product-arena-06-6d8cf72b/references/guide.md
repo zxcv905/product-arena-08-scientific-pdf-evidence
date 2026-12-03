@@ -2,15 +2,28 @@
 
 ## Scope and dependencies
 
-`scripts/section_notes.py` validates, searches, and exports notes against an **existing UTF-8 source text**. It intentionally does not parse PDFs, run OCR, download files, or provide generic multi-format extraction. Python 3.10+ and the standard library are sufficient; there is no installation, configuration directory, network access, credential, or write to the Skill package.
+`scripts/section_notes.py` drafts, validates, searches, and exports notes against an **existing UTF-8 source text**. It intentionally does not parse PDFs, run OCR, download files, or provide generic multi-format extraction. Python 3.10+ and the standard library are sufficient; there is no installation, configuration directory, network access, credential, or write to the Skill package.
 
-Every command requires three distinct explicit file paths. Relative paths resolve from the caller's current directory, not from the JSON package or script. The CLI reads only `--source-text` and `--notes-package`, creates the parent of `--output` if needed, and writes only `--output`.
+`validate`, `export`, and `search` require three distinct explicit paths: `--source-text`, `--notes-package`, and `--output`. `draft` instead requires distinct `--source-text`, `--case-json`, `--task-md`, `--output` (new notes JSON), and `--result-output` (new original-contract result JSON). Relative paths resolve from the caller's current directory, not from the JSON package or script. Commands create output parents if needed and write only their declared outputs. Draft outputs must not already exist; no human-edited draft is overwritten.
 
 ## Exact invocation
 
 Installed challenge runtime:
 
 ```sh
+python /skills/weekly-skill/scripts/section_notes.py draft \
+  --source-text /app/work/paper.txt \
+  --case-json /input/case.json \
+  --task-md /input/task.md \
+  --output /app/output/notes.json \
+  --result-output /app/output/result.json \
+  --title "Verified actual paper title" \
+  --extraction-status partial \
+  --extraction-warning "Two-column reading order requires review." \
+  --heading 'introduction=1 Introduction' \
+  --heading 'methods=2 Methods' \
+  --heading 'results@2=3 Results'
+
 python /skills/weekly-skill/scripts/section_notes.py validate \
   --source-text /app/work/paper.txt \
   --notes-package /app/output/notes.json \
@@ -35,18 +48,30 @@ For a working copy, replace `/skills/weekly-skill/scripts/section_notes.py` with
 
 Commands:
 
-- `validate`: write `validation.json` containing provenance, a source matrix, section/field coverage matrices, errors, and warnings.
+- `draft`: read the actual case JSON and task Markdown plus source text; resolve explicit real headings; write a new partial notes package and matching `result.json`, then read both back and validate the notes. Every non-empty blank-line-delimited passage becomes a verbatim, exactly located candidate note, split only at real form-feed boundaries when necessary. Field labels are reviewable heading/cue heuristics. Result answers remain null/empty and status remains `partial`; missing core candidates remain errors rather than invented absence claims.
+- `validate`: write `validation.json` containing provenance, a source matrix, section/paragraph/field coverage matrices, errors, and warnings.
 - `export`: run the same validation and write readable Markdown. If validation fails, the file is explicitly labeled as a draft and contains the errors; exit status is nonzero.
-- `search`: run validation and write full matching note objects as JSON in source section/note order. If validation fails, `results` is empty and the errors are retained.
+- `search`: run validation and write full matching note objects as JSON in source section/note order. If validation fails, `results` is empty unless `--allow-invalid` is explicitly supplied; errors and `draft_only` state are retained either way.
+
+Draft options:
+
+- `--heading SECTION_ID[@N]=EXACT_HEADING`: required and repeatable in source order. `N` is the 1-based exact occurrence in the whole source; the default is `1`. This supports contents/body repetitions without fuzzy heading matching. Unknown, duplicate, nonordered, or ambiguous locations fail before output is written.
+- `--source-id TEXT` and `--title TEXT`: stable source metadata. The default source ID derives from `case_id`; an omitted title is explicitly `Paper title not yet verified` (a verified `paper_title` in the case is used when present).
+- `--extraction-status partial|complete`: defaults to `partial`. Choose `complete` only after inspecting extraction coverage and reading order. `failed` is not a draftable readable-source state.
+- `--extraction-warning TEXT`: repeatable honest extraction boundary, copied into `source.extraction_warnings`.
+
+The case must have a nonempty string `case_id`. Supported `output_contract` shapes are a list of field names/objects, a map under `fields`, a direct field map, or a JSON-schema-style `properties` object. Every declared field is initialized in `result_fields`; `case_id` is always present, status is `partial`, sources identify the source ID/hash, and no requested answer is fabricated. `task_text` and SHA-256 values of the actual case/task bytes are retained in `notes.json.task`. Nonempty text before the first declared heading produces explicit draft and validation warnings. All supplied outline sections are initially requested and partial so omissions cannot silently disappear.
 
 Search options:
 
-- `--query TEXT`: literal Unicode case-insensitive substring, not a regex; the default empty string matches every note.
+- `--query TEXT`: Unicode case-insensitive query; the default empty string matches every note.
+- `--query-mode literal|all_terms`: `literal` is the backward-compatible contiguous substring mode. `all_terms` splits on whitespace and requires every term somewhere across the same note; it is not semantic ranking and does not split unspaced Chinese text.
+- `--allow-invalid`: opt in to searching an invalid partial package. Output has `results_validated: false`, `draft_only: true`, and all errors; search still exits `1`.
 - `--field FIELD`: repeatable; allowed values are `research_question`, `data_sample`, `methods_conditions`, `key_result`, `conclusion`, `limitation`, `unresolved_not_reported`, `context`, and `other`.
 - `--section SECTION_ID`: repeatable source outline ID.
 - `--term TERM`: repeatable exact case/whitespace-normalized canonical term or alias.
 
-Repeated fields are ORed, repeated sections are ORed, and repeated terms are ANDed. Different filter kinds and the literal query are ANDed. Unknown terms match nothing. There is no relevance score or nondeterministic ranking. Zero matches is success with `count: 0`.
+Repeated fields are ORed, repeated sections are ORed, and repeated terms are ANDed. Different filter kinds and the query are ANDed. Unknown terms match nothing. There is no relevance score or nondeterministic ranking. Zero matches retains the command's validation-dependent exit status. Search JSON records `query_mode`, normalized `query_terms`, `results_validated`, and `draft_only`; `matched_on` lists literal-match fields or, in `all_terms` mode, fields containing at least one matched term.
 
 ## JSON package schema
 
@@ -104,7 +129,7 @@ The package is editable UTF-8 JSON. Duplicate JSON object keys are rejected. All
 
 All seven core fields must be declared. `context` and `other` may additionally be declared/used. A core field is covered by at least one note of that field **or** a scoped top-level `not_reported` entry. Thus a fixed field checklist never changes the section skeleton.
 
-`result_fields` may contain any JSON values required by the actual case. Missing contract keys are errors; retained undeclared keys produce warnings. If it has `case_id`, it must equal the package `case_id`. Copy this object to the actual final `result.json` rather than assuming the validation report is the case answer.
+`result_fields` may contain any JSON values required by the actual case. Missing contract keys are errors; retained undeclared keys produce warnings. `case_id` is mandatory even when the contract omitted it and must equal the package `case_id`. If `sources` is declared, it must be nonempty so partial results still identify their material. Copy this object to actual final `result.json` rather than assuming the validation report is the case answer. A top-level result status of `success`/`complete`/`completed` is invalid unless extraction is `complete` and every requested section is `covered`; explicit gaps may still remain visible as warnings when they are genuine reading outcomes.
 
 ### `sections`
 
@@ -139,6 +164,8 @@ A covered/partial section needs a summary. Except for the first source section, 
 ```
 
 At least one of `author_claim` and `reviewer_synthesis` must be nonempty. Across the package, both voices must occur at least once. `numbers`, `conditions`, and `limitations` are arrays of **exact evidence-quote substrings**, not newly normalized values. Numeric and condition spans must also occur verbatim in the author claim or reviewer synthesis. Limitation notes need `limitations`; unresolved/not-reported notes need `not_reported` detail.
+
+The `draft` command sets `author_claim` to the exact passage, extracts all recognized number/unit spans, and creates cue-to-sentence-end candidate condition spans for method/result notes. Only the first note receives an explicit draft-review statement in `reviewer_synthesis`; this is process metadata, not scientific interpretation. Field classification and condition spans must be reviewed, split, or corrected by the agent. Drafting does not infer term aliases, contradiction resolution, final section summaries, or task answers.
 
 For `data_sample`, `methods_conditions`, and `key_result`, every number token in the chosen quote must be retained in `numbers`. Any number used in either claim must occur in the quote and be recorded. Adjacent common units such as `%`, `C`, `Hz`, `eV`, `ms`, and `participants` are checked when a numeric span is present. Condition-cue checks (`under`, `when`, `using`, `with`, `without`, `if`, `provided that`, `at`) apply to key-result and methods-condition notes. Choose a focused quote so unrelated numbers do not become artificial requirements.
 
@@ -212,19 +239,19 @@ A contradiction record is:
 - `status`: `valid`, `valid_with_warnings`, or `invalid`; `valid` is true only when there are no errors.
 - `source`: declared/actual source hashes, package hash, byte count, form-feed count, and extraction state.
 - `source_matrix`: actual heading/body/section offsets and heading occurrences.
-- `coverage_matrix`: every outline section in source order, requested/status/note counts, fields, coverage note, and source offsets.
+- `coverage_matrix`: every outline section in source order, requested/status/note counts, fields, coverage note, source offsets, `source_paragraphs`, `paragraphs_with_evidence`, and `paragraphs_without_evidence`. Paragraph accounting locates review gaps; it does not assert that every paragraph is a key finding.
 - `field_coverage`: every declared/core field's note IDs or explicit not-reported statements.
 - `errors` and `warnings`: stable `{code, path, message}` objects.
 
-Important errors include wrong source/quote hashes, absent or fuzzy quotes, wrong page/form-feed/paragraph/section/figure-table locators, missing/reordered sections, missing requested coverage, missing core fields, dropped numeric/condition/limitation spans, duplicate IDs/notes, unregistered claim-key conflicts, alias collisions, and lost original result fields. A covered section whose real heading contains `limitation`/`limitations`/`局限` must contain a limitation note. Warnings do not make evidence invalid, but they must remain in final outputs.
+Important errors include wrong source/quote hashes, absent or fuzzy quotes, wrong page/form-feed/paragraph/section/figure-table locators, missing/reordered sections, missing requested coverage, missing core fields, dropped numeric/condition/limitation spans, duplicate IDs/notes, unregistered claim-key conflicts, alias collisions, missing result `case_id`, empty declared sources, false success over partial extraction/requested sections, and lost original result fields. A covered section whose real heading contains `limitation`/`limitations`/`局限` must contain a limitation note. A nonempty source prefix before the first heading produces `UNOUTLINED_PREFIX`. Warnings do not make evidence invalid, but they must remain in final outputs.
 
 ## Exit codes
 
 | Code | Meaning |
 |---:|---|
-| `0` | Command wrote its requested output and validation had no errors. Warnings and zero search matches still return 0. |
-| `1` | Validation completed and output was written, but evidence/schema/coverage errors exist. Exported Markdown is a draft; search results are empty. |
-| `2` | CLI usage, unreadable/non-UTF-8 input, malformed/duplicate-key/non-object JSON, path collision, or output I/O failure. Output is not guaranteed. |
+| `0` | Command wrote its requested output(s) and validation had no errors. Warnings, a partial result status, and zero search matches can still return 0; this is not a scientific-completeness proof. |
+| `1` | Validation completed and output was written, but evidence/schema/coverage errors exist. Draft still writes honest partial notes/result files. Exported Markdown is a draft; search results are empty unless `--allow-invalid` was explicit, and that opt-in does not change exit `1`. |
+| `2` | CLI usage, unreadable/non-UTF-8 input, malformed/duplicate-key/non-object JSON, invalid case/heading/contract, path collision, existing draft output, or output I/O failure. Output is not guaranteed. |
 | `3` | Unexpected internal program failure; inspect stderr and preserve partial files for human takeover. |
 
 ## Runnable synthetic example (not an official case or answer)
@@ -420,4 +447,5 @@ Expected outcomes: all three commands exit `0`; validation is `valid_with_warnin
 - Number-unit and condition-cue checks are conservative heuristics, not a scientific completeness proof. Human reading must catch dropped qualifiers, uncommon units, formulas, table structure, and misleading claims.
 - Duplicate/conflict detection depends on precise `claim_key` annotations and exact normalized aliases. It does not perform semantic entity resolution or forced conceptual merging.
 - `not_reported` records an explicit scoped reading outcome, not proof that information does not exist anywhere. Review the entire available paper and captions before finalizing it.
-- Search is deterministic literal filtering, not semantic retrieval. JSON is the reusable source of truth; Markdown is a readable export. The final human readback and original-case answer remain mandatory.
+- Drafting intentionally requires agent-supplied real headings; it does not auto-detect document structure or prove outline completeness. Passage segmentation depends on extracted blank lines/form feeds. Heading/cue field labels and candidate conditions are heuristic, verbatim inventories can be large, and a whole paragraph may contain multiple concepts requiring manual splitting. No automatic scientific summarization, term extraction, contradiction resolution, or task answering is claimed.
+- Search is deterministic literal or whitespace-term filtering, not semantic retrieval. JSON is the reusable source of truth; Markdown is a readable export. The final human readback and original-case answer remain mandatory.
