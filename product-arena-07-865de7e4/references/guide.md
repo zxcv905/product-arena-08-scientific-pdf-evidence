@@ -6,7 +6,7 @@
 
 At least one of `latexmk`, `pdflatex`, `xelatex`, `lualatex`, or `tectonic` must be on `PATH` for compilation. `auto` tries `latexmk`, `pdflatex`, `xelatex`, `lualatex`, then `tectonic`; `latexmk` is invoked with `-pdf`, so select an explicit Unicode engine when required by the template. Optional `--render-preview` uses an existing `pdftoppm` (Poppler). Absence of Poppler does not change a successful compilation result.
 
-The main input must be a `.tex` file inside the project. The output directory must not equal or contain the project. A project-nested output directory is allowed and excluded from source-tree hashes, but a separate fresh output directory is preferable. The script writes no LaTeX source; engines receive an output directory. Project files are hashed before and after because an engine's complete filesystem behavior cannot be sandboxed by this script.
+The main input must be a `.tex` file inside the project. The output directory must be new or empty and must not equal or contain the project. A non-empty output directory is refused with exit 2 before any file is written, preventing stale PDFs, previews, logs, or reports from being attributed to a new build; existing files are left untouched. A project-nested output directory is allowed and excluded from source-tree hashes, but a separate new output directory is preferable. The script writes no LaTeX source; engines receive an output directory. Project files are hashed before and after because an engine's complete filesystem behavior cannot be sandboxed by this script.
 
 ## Exact invocation
 
@@ -52,6 +52,8 @@ Each run record includes the exact argument list and display command, project wo
 
 `build-report.json` also records requested/resolved inputs, main-file hash, available-tool version probes, runtime, complete project file hashes before/after (excluding the output directory and VCS metadata), convergence, preview state, and limitations. Paths inside the output directory are stored relative to it. PDF hashes support identity checks, not a claim that different TeX versions or timestamps produce byte-identical PDFs.
 
+This build directory is evidence, not the complete case result. The Agent must still place the final editable `.tex` and required dependencies under `/app/output`, create `/app/output/result.json` with every original `output_contract` field and `case_id`, resolve all declared paths, and match any delivered PDF to `final_pdf_sha256` from a genuinely successful build.
+
 The heuristic parser covers missing inputs/packages/classes/fonts, undefined controls, math and environment errors, table alignment errors, missing/unresolved bibliography and references, rerun requests, fatal/generic TeX errors, and overfull/underfull boxes. It parses the entire captured log set, distinguishes explicit from inferred locations, and gives a likely cause plus a conservative action. It can miss engine-specific messages, misinfer locations in unusual logs, and report cascades. Always inspect raw evidence and rendered output. It does not validate scientific meaning, numerical fidelity, bibliography accuracy, or all template rules.
 
 ## Status, exit codes, and failure handling
@@ -65,7 +67,7 @@ The heuristic parser covers missing inputs/packages/classes/fonts, undefined con
 | `input_error` | 2 | Project/main/output validation failed; no engine was run. |
 | `no_engine` | 3 | Requested engine detection failed; no compilation or PDF success is claimed. |
 
-Argument-syntax errors are reported by `argparse` with exit 2 and may precede report creation. Reports are written before compilation and after each run, so usable partial evidence survives ordinary failures. Missing engine, missing input, timeout, and preview failure are different states. In particular, a missing optional renderer leaves compilation status intact and sets `preview.status` to `unavailable`; no engine means no compilation was attempted. Correct inputs or provide an existing executable, then rerun into a fresh output directory. The script never installs a missing dependency or edits scientific content to make an error disappear.
+Argument-syntax errors and refusal of a non-empty output directory are reported with exit 2 before report creation; the latter leaves all prior files untouched. Other `input_error` validation failures write an honest report into the new or empty output. Reports are written before compilation and after each run, so usable partial evidence survives ordinary failures. Missing engine, missing input, timeout, and preview failure are different states. In particular, a missing optional renderer leaves compilation status intact and sets `preview.status` to `unavailable`; no engine means no compilation was attempted. Correct inputs or provide an existing executable, then rerun into a fresh output directory. The script never installs a missing dependency or edits scientific content to make an error disappear.
 
 ## Minimal synthetic example — interface illustration only
 

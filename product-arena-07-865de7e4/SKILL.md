@@ -26,7 +26,7 @@ python /skills/weekly-skill/scripts/latex_build_rescue.py \
   --engine auto --runs 3 --timeout 180 --render-preview
 ```
 
-Use a fresh output directory. Select `--engine xelatex`, `lualatex`, or another installed engine when the template requires it instead of relying on `auto`; see [references/guide.md](references/guide.md) for detection order and all options. The script records tool versions, baseline/repeat commands, working directory, logs, exit codes, durations, source/input and artifact hashes, convergence, and optional first-page rendering. It performs no compilation and exits nonzero when no engine is available.
+Use a new or empty output directory; the script refuses a non-empty one before writing so stale PDFs, previews, or reports cannot be mistaken for the current build, and it leaves prior files untouched. Select `--engine xelatex`, `lualatex`, or another installed engine when the template requires it instead of relying on `auto`; see [references/guide.md](references/guide.md) for detection order and all options. The script records tool versions, baseline/repeat commands, working directory, logs, exit codes, durations, source/input and artifact hashes, convergence, and optional first-page rendering. It performs no compilation and exits nonzero when no engine is available.
 
 ## 3. Diagnose causes before editing
 
@@ -54,4 +54,4 @@ Place final editable artifacts and dependencies under `/app/output`, together wi
 - source/evidence mapping, uncertainty and human-confirmation items, and a complete change record;
 - build-report/diagnostics paths, selected engine and versions, run/convergence outcome, and limitations.
 
-Do not discard unknown contract fields or replace them with this Skill's generic schema. Validate JSON and all paths, inspect final source/diff and available previews, and ensure the result contains no claim of real compilation unless an actual engine run supports it. Runtime artifacts are not a substitute for required JSON fields.
+Do not discard unknown contract fields or replace them with this Skill's generic schema. Validate JSON and resolve every result path relative to `/app/output`: the primary editable `.tex` and all required dependencies must actually be delivered there, not merely remain under `/app/work`. Inspect final source/diff and available previews, cross-check a delivered PDF against the successful build report's `final_pdf_sha256`, and ensure the result contains no claim of real compilation unless an actual engine run supports it. Runtime artifacts are not a substitute for required JSON fields.

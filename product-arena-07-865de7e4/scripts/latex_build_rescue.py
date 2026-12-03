@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-SCHEMA_VERSION = "1.0"
+SCHEMA_VERSION = "1.1"
 ENGINES = ("latexmk", "pdflatex", "xelatex", "lualatex", "tectonic")
 AUTO_ORDER = ("latexmk", "pdflatex", "xelatex", "lualatex", "tectonic")
 AUX_SUFFIXES = (".aux", ".bbl", ".bcf", ".lof", ".lot", ".out", ".run.xml", ".toc")
@@ -770,9 +770,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = argument_parser().parse_args(argv)
     output = Path(args.output).expanduser().resolve()
     try:
+        if output.exists() and not output.is_dir():
+            print(f"Cannot use output path because it is not a directory: {output}", file=sys.stderr)
+            return 2
+        if output.is_dir() and any(output.iterdir()):
+            print(
+                f"Cannot reuse non-empty output directory {output}: stale artifacts could be mistaken for this build. "
+                "Choose a new or empty directory; existing files were left untouched and no new report was written.",
+                file=sys.stderr,
+            )
+            return 2
         output.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
-        print(f"Cannot create output directory {output}: {exc}", file=sys.stderr)
+        print(f"Cannot prepare output directory {output}: {exc}", file=sys.stderr)
         return 2
 
     project = Path(args.project).expanduser().resolve()
