@@ -4,7 +4,7 @@
 
 `scripts/section_notes.py` drafts, validates, searches, and exports notes against an **existing UTF-8 source text**. It intentionally does not parse PDFs, run OCR, download files, or provide generic multi-format extraction. Python 3.10+ and the standard library are sufficient; there is no installation, configuration directory, network access, credential, or write to the Skill package.
 
-`validate`, `export`, and `search` require three distinct explicit paths: `--source-text`, `--notes-package`, and `--output`. `draft` instead requires distinct `--source-text`, `--case-json`, `--task-md`, `--output` (new notes JSON), and `--result-output` (new original-contract result JSON). Relative paths resolve from the caller's current directory, not from the JSON package or script. Commands create output parents if needed and write only their declared outputs. Draft outputs must not already exist; no human-edited draft is overwritten.
+`validate`, `export`, `search`, and `sync-result` require three distinct explicit paths: `--source-text`, `--notes-package`, and `--output`. `draft` instead requires distinct `--source-text`, `--case-json`, `--task-md`, `--output` (new notes JSON), and `--result-output` (new original-contract result JSON). Relative paths resolve from the caller's current directory, not from the JSON package or script. Commands create output parents if needed and write only their declared outputs. Draft outputs must not already exist; no human-edited draft is overwritten. `sync-result` replaces only its declared result output after error-free validation; validation errors leave an existing result untouched.
 
 ## Exact invocation
 
@@ -29,6 +29,11 @@ python /skills/weekly-skill/scripts/section_notes.py validate \
   --notes-package /app/output/notes.json \
   --output /app/output/validation.json
 
+python /skills/weekly-skill/scripts/section_notes.py sync-result \
+  --source-text /app/work/paper.txt \
+  --notes-package /app/output/notes.json \
+  --output /app/output/result.json
+
 python /skills/weekly-skill/scripts/section_notes.py export \
   --source-text /app/work/paper.txt \
   --notes-package /app/output/notes.json \
@@ -50,6 +55,7 @@ Commands:
 
 - `draft`: read the actual case JSON and task Markdown plus source text; resolve explicit real headings; write a new partial notes package and matching `result.json`, then read both back and validate the notes. Every non-empty blank-line-delimited passage becomes a verbatim, exactly located candidate note, split only at real form-feed boundaries when necessary. Field labels are reviewable heading/cue heuristics. Result answers remain null/empty and status remains `partial`; missing core candidates remain errors rather than invented absence claims.
 - `validate`: write `validation.json` containing provenance, a source matrix, section/paragraph/field coverage matrices, errors, and warnings.
+- `sync-result`: run the same validation against the actual source and edited notes. If there are no errors, write exactly `result_fields` as the original-contract result JSON and read it back; this intentionally replaces a stale result. If validation fails, exit `1` without creating or modifying the result output, and use `validate` for detailed errors. Warnings and an honest `partial` result status do not block synchronization.
 - `export`: run the same validation and write readable Markdown. If validation fails, the file is explicitly labeled as a draft and contains the errors; exit status is nonzero.
 - `search`: run validation and write full matching note objects as JSON in source section/note order. If validation fails, `results` is empty unless `--allow-invalid` is explicitly supplied; errors and `draft_only` state are retained either way.
 
@@ -129,7 +135,7 @@ The package is editable UTF-8 JSON. Duplicate JSON object keys are rejected. All
 
 All seven core fields must be declared. `context` and `other` may additionally be declared/used. A core field is covered by at least one note of that field **or** a scoped top-level `not_reported` entry. Thus a fixed field checklist never changes the section skeleton.
 
-`result_fields` may contain any JSON values required by the actual case. Missing contract keys are errors; retained undeclared keys produce warnings. `case_id` is mandatory even when the contract omitted it and must equal the package `case_id`. If `sources` is declared, it must be nonempty so partial results still identify their material. Copy this object to actual final `result.json` rather than assuming the validation report is the case answer. A top-level result status of `success`/`complete`/`completed` is invalid unless extraction is `complete` and every requested section is `covered`; explicit gaps may still remain visible as warnings when they are genuine reading outcomes.
+`result_fields` may contain any JSON values required by the actual case. Missing contract keys are errors; retained undeclared keys produce warnings. `case_id` is mandatory even when the contract omitted it and must equal the package `case_id`. If `sources` is declared, it must be nonempty so partial results still identify their material. After validation has no errors, use `sync-result` to write this object to the actual final `result.json` and verify the readback; do not assume the validation report is the case answer. A top-level result status of `success`/`complete`/`completed` is invalid unless extraction is `complete` and every requested section is `covered`; explicit gaps may still remain visible as warnings when they are genuine reading outcomes.
 
 ### `sections`
 
@@ -250,7 +256,7 @@ Important errors include wrong source/quote hashes, absent or fuzzy quotes, wron
 | Code | Meaning |
 |---:|---|
 | `0` | Command wrote its requested output(s) and validation had no errors. Warnings, a partial result status, and zero search matches can still return 0; this is not a scientific-completeness proof. |
-| `1` | Validation completed and output was written, but evidence/schema/coverage errors exist. Draft still writes honest partial notes/result files. Exported Markdown is a draft; search results are empty unless `--allow-invalid` was explicit, and that opt-in does not change exit `1`. |
+| `1` | Validation completed, but evidence/schema/coverage errors exist. Draft still writes honest partial notes/result files. Exported Markdown is a draft; search results are empty unless `--allow-invalid` was explicit, and that opt-in does not change exit `1`. `sync-result` does not create or modify its result output on validation errors. |
 | `2` | CLI usage, unreadable/non-UTF-8 input, malformed/duplicate-key/non-object JSON, invalid case/heading/contract, path collision, existing draft output, or output I/O failure. Output is not guaranteed. |
 | `3` | Unexpected internal program failure; inspect stderr and preserve partial files for human takeover. |
 

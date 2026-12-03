@@ -46,7 +46,13 @@ Use this Skill after the actual paper has been supplied and readable source text
    ```
 
    `literal` remains the default exact substring mode; `all_terms` ANDs whitespace-delimited terms across a note and combines with field/section/term filters. Invalid packages return no matches by default. To inspect an honest partial draft, add `--allow-invalid`: matches are marked `draft_only`, validation errors remain attached, and the command still exits `1`; never present these as validated results.
-10. **Repair and read back.** Re-read the source for wrong quotes/pages/locators, missing or reordered sections, dropped numbers/units/conditions/limitations, duplicate or contradictory claims, unanswered task questions, and lost contract fields. Finally read `/app/output/result.json`, `notes.json`, `notes.md`, and `validation.json` back from disk, in chunks if needed. Finish with `success` only after evidence, requested answers, extraction, and requested-section coverage are closed; otherwise keep an honest useful `partial` result with exact gaps and human takeover locations.
+10. **Synchronize, repair, and read back.** Re-read the source for wrong quotes/pages/locators, missing or reordered sections, dropped numbers/units/conditions/limitations, duplicate or contradictory claims, unanswered task questions, and lost contract fields. After validation has no errors, synchronize the reviewed original-contract result instead of manually copying it:
+
+   ```sh
+   python /skills/weekly-skill/scripts/section_notes.py sync-result --source-text /app/work/paper.txt --notes-package /app/output/notes.json --output /app/output/result.json
+   ```
+
+   This writes exactly `result_fields` to `result.json` and reads it back. If validation fails, it exits `1` and leaves an existing result untouched; inspect `validation.json`, repair the notes, and retry. Finally read `/app/output/result.json`, `notes.json`, `notes.md`, and `validation.json` back from disk, in chunks if needed. Finish with `success` only after evidence, requested answers, extraction, and requested-section coverage are closed; otherwise keep an honest useful `partial` result with exact gaps and human takeover locations.
 
 ## Output set
 

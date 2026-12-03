@@ -2059,7 +2059,7 @@ def ensure_distinct_paths(source: Path, package: Path, output: Path) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="section_notes.py",
-        description="Draft, validate, search, or export section-aligned evidence notes from existing UTF-8 text.",
+        description="Draft, validate, synchronize results, search, or export section-aligned evidence notes from existing UTF-8 text.",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -2095,6 +2095,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     common(subparsers.add_parser("validate", help="write a validation and coverage report"))
     common(subparsers.add_parser("export", help="write readable Markdown notes"))
+    common(
+        subparsers.add_parser(
+            "sync-result",
+            help="validate notes, then write and read back exact result_fields as result JSON",
+        )
+    )
     search = subparsers.add_parser("search", help="write deterministic filtered note results as JSON")
     common(search)
     search.add_argument("--query", default="", help="case-insensitive query; empty matches all")
@@ -2167,6 +2173,18 @@ def run(args: argparse.Namespace) -> int:
         write_json(args.output, report)
     elif args.command == "export":
         write_output(args.output, render_markdown(package, report))
+    elif args.command == "sync-result":
+        if not report["valid"]:
+            print(
+                f"sync-result: {report['status']}; "
+                f"{len(report['errors'])} error(s), {len(report['warnings'])} warning(s); "
+                "result not written; run validate for details"
+            )
+            return 1
+        write_json(args.output, package["result_fields"])
+        result_readback, _ = read_json(args.output)
+        if result_readback != package["result_fields"]:
+            raise InputError("synchronized result.json readback differs from notes.json result_fields")
     elif args.command == "search":
         results = (
             search_results(package, validator, args)
