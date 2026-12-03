@@ -14,8 +14,14 @@ from pathlib import Path
 from typing import Any, Iterable
 
 
-SCHEMA_VERSION = "1.0"
+SCHEMA_VERSION = "1.0"  # Graph schema remains readable by v1; CLI workflow version is 2.0.
+TOOL_VERSION = "2.0"
 MAX_QUOTE_CHARS = 500
+EVIDENCE_KEYS = {
+    "source_id", "paragraph_id", "quote", "paragraph_sha256",
+    "quote_sha256", "attribution", "strength",
+}
+PATCH_COLLECTIONS = ("nodes", "edges", "alias_merges", "conflicts", "gaps", "change_log")
 ID_RE = re.compile(r"^(?:n|e|m|c|g|h):[a-z0-9][a-z0-9._:-]{0,127}$")
 QUERY_ID_RE = re.compile(r"^q:[a-z0-9][a-z0-9._:-]{0,127}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -96,7 +102,7 @@ def read_json(path: Path) -> Any:
 def write_json(path: Path, value: Any) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        path.write_text(json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
     except (OSError, UnicodeError) as exc:
         raise ReadWriteError(f"Cannot write UTF-8 JSON {path}: {exc}") from exc
 
@@ -568,7 +574,7 @@ def empty_graph(index: dict[str, Any]) -> dict[str, Any]:
             "id": "h:init",
             "action": "init",
             "target_ids": [],
-            "description": "Initialized an empty editable graph; the agent must read the papers and populate it manually.",
+            "description": "Initialized an empty editable graph; the agent must read both papers and populate source-scoped records with apply.",
         }],
     }
 
@@ -593,6 +599,12 @@ def validate_evidence(
         if not isinstance(item, dict):
             errors.append(f"{label}: must be an object.")
             continue
+        unknown_keys = set(item) - EVIDENCE_KEYS
+        if unknown_keys:
+            errors.append(
+                f"{label}: unsupported evidence fields {sorted(unknown_keys)}; "
+                "positions are organizer/JATS paragraph_id values, never invented PDF pages."
+            )
         source_id = string_value(item.get("source_id"))
         paragraph_id = string_value(item.get("paragraph_id"))
         quote = item.get("quote")
@@ -619,6 +631,35 @@ def validate_evidence(
             errors.append(f"{label}: attribution must be one of {sorted(ATTRIBUTIONS)}.")
         if item.get("strength") not in STRENGTHS:
             errors.append(f"{label}: strength must be one of {sorted(STRENGTHS)}.")
+
+
+def evidence_source_ids(record: dict[str, Any]) -> set[str]:
+    """Derive provenance only from validated evidence, never from labels or ID spelling."""
+    evidence = record.get("evidence", [])
+    if not isinstance(evidence, list):
+        return set()
+    return {
+        item["source_id"] for item in evidence
+        if isinstance(item, dict) and isinstance(item.get("source_id"), str)
+    }
+
+
+def validate_declared_sources(
+    record: dict[str, Any], owner: str, actual: set[str], source_ids: set[str], errors: list[str]
+) -> None:
+    declared = record.get("source_ids")
+    if declared is None:
+        return
+    if (
+        not isinstance(declared, list)
+        or any(not isinstance(item, str) for item in declared)
+        or len(declared) != len(set(declared))
+        or any(item not in source_ids for item in declared)
+    ):
+        errors.append(f"{owner}: source_ids must be a de-duplicated list of indexed source IDs.")
+        return
+    if set(declared) != actual:
+        errors.append(f"{owner}: declared source_ids {sorted(declared)} do not match referenced/evidenced sources {sorted(actual)}.")
 
 
 def validate_record_ids(records: Any, prefix: str, collection: str, errors: list[str]) -> dict[str, dict[str, Any]]:
@@ -664,7 +705,7 @@ def validate_graph(graph: Any, index: dict[str, Any], previous_graph: Any = None
     if not isinstance(graph_sources, list):
         errors.append("sources must be a list copied from the material index.")
     else:
-        graph_source_map = {item.get("source_id"): item for item in graph_sources if isinstance(item, dict)}
+        graph_source_map = {item.get("source_id"): item for item in graph_sources if isinstance(item, dict) and isinstance(item.get("source_id"), str)}
         if set(graph_source_map) != source_ids:
             errors.append(f"sources IDs {sorted(graph_source_map)} do not exactly match material sources {sorted(source_ids)}.")
         for source_id in sorted(source_ids & set(graph_source_map)):
@@ -692,7 +733,7 @@ def validate_graph(graph: Any, index: dict[str, Any], previous_graph: Any = None
             errors.append(f"Predicate {name}: definition is required.")
         for key in ("subject_types", "object_types"):
             allowed = declaration.get(key)
-            if not isinstance(allowed, list) or not allowed or any(item not in node_types for item in allowed):
+            if not isinstance(allowed, list) or not allowed or any(not isinstance(item, str) or item not in node_types for item in allowed):
                 errors.append(f"Predicate {name}.{key}: must be a non-empty list of declared node types.")
     lookup = paragraph_lookup(index)
     nodes = validate_record_ids(graph.get("nodes"), "n", "nodes", errors)
@@ -718,44 +759,71 @@ def validate_graph(graph: Any, index: dict[str, Any], previous_graph: Any = None
         if not isinstance(node.get("attributes", {}), dict):
             errors.append(f"Node {node_id}: attributes must be an object when present.")
         merged_into = node.get("merged_into")
-        if merged_into is not None and merged_into not in nodes:
+        if merged_into is not None and (not isinstance(merged_into, str) or merged_into not in nodes):
             errors.append(f"Node {node_id}: merged_into references missing node {merged_into!r}.")
         if merged_into == node_id:
             errors.append(f"Node {node_id}: cannot merge into itself.")
         validate_evidence(node.get("evidence"), f"node {node_id}", lookup, source_ids, errors)
+        node_sources = evidence_source_ids(node)
+        if len(node_sources) != 1:
+            errors.append(f"Node {node_id}: substantive node evidence must have exactly one source scope; found {sorted(node_sources)}.")
+        elif "source_id" in node and node.get("source_id") != next(iter(node_sources)):
+            errors.append(f"Node {node_id}: declared source_id differs from its evidence source.")
+    node_source_map = {
+        node_id: next(iter(evidence_source_ids(node)), None) for node_id, node in nodes.items()
+    }
     for edge_id, edge in edges.items():
         predicate = edge.get("predicate")
-        if predicate not in predicates:
+        if not isinstance(predicate, str) or predicate not in predicates:
             errors.append(f"Edge {edge_id}: undeclared predicate {predicate!r}.")
         if edge.get("type") != predicate:
             errors.append(f"Edge {edge_id}: type must equal its declared predicate.")
         subject = edge.get("subject")
         object_id = edge.get("object")
-        if subject not in nodes:
+        if not isinstance(subject, str) or subject not in nodes:
             errors.append(f"Edge {edge_id}: missing subject endpoint {subject!r}.")
-        if object_id not in nodes:
+        if not isinstance(object_id, str) or object_id not in nodes:
             errors.append(f"Edge {edge_id}: missing object endpoint {object_id!r}.")
         if edge.get("direction") != "subject_to_object":
             errors.append(f"Edge {edge_id}: direction must be 'subject_to_object'.")
-        if predicate in predicates and isinstance(predicates[predicate], dict):
+        if isinstance(predicate, str) and predicate in predicates and isinstance(predicates[predicate], dict):
             declaration = predicates[predicate]
             if declaration.get("direction") != edge.get("direction"):
                 errors.append(f"Edge {edge_id}: direction differs from predicate declaration.")
-            if subject in nodes and nodes[subject].get("type") not in declaration.get("subject_types", []):
+            if isinstance(subject, str) and subject in nodes and nodes[subject].get("type") not in declaration.get("subject_types", []):
                 errors.append(f"Edge {edge_id}: subject type is not allowed by predicate {predicate}.")
-            if object_id in nodes and nodes[object_id].get("type") not in declaration.get("object_types", []):
+            if isinstance(object_id, str) and object_id in nodes and nodes[object_id].get("type") not in declaration.get("object_types", []):
                 errors.append(f"Edge {edge_id}: object type is not allowed by predicate {predicate}.")
         conditions = edge.get("conditions")
-        if not isinstance(conditions, list) or any(condition not in nodes for condition in conditions):
+        if not isinstance(conditions, list) or any(not isinstance(condition, str) or condition not in nodes for condition in conditions):
             errors.append(f"Edge {edge_id}: conditions must be a list of existing condition-node IDs (or an empty list).")
         elif any(nodes[condition].get("type") != "condition" for condition in conditions):
             errors.append(f"Edge {edge_id}: every conditions entry must reference a node of type 'condition'.")
         validate_evidence(edge.get("evidence"), f"edge {edge_id}", lookup, source_ids, errors)
+        edge_sources = evidence_source_ids(edge)
+        if len(edge_sources) != 1:
+            errors.append(f"Edge {edge_id}: substantive edge evidence must have exactly one source scope; found {sorted(edge_sources)}.")
+            edge_source = None
+        else:
+            edge_source = next(iter(edge_sources))
+            if "source_id" in edge and edge.get("source_id") != edge_source:
+                errors.append(f"Edge {edge_id}: declared source_id differs from its evidence source.")
+        if edge_source is not None:
+            for endpoint_label, endpoint in (("subject", subject), ("object", object_id)):
+                if isinstance(endpoint, str) and endpoint in node_source_map and node_source_map[endpoint] != edge_source:
+                    errors.append(f"Edge {edge_id}: {endpoint_label} {endpoint} belongs to another paper; use a query/conflict, not a pooled edge.")
+            if isinstance(conditions, list):
+                for condition in conditions:
+                    if isinstance(condition, str) and condition in node_source_map and node_source_map[condition] != edge_source:
+                        errors.append(f"Edge {edge_id}: condition {condition} belongs to another paper; cross-paper condition pooling is forbidden.")
+    edge_source_map = {
+        edge_id: next(iter(evidence_source_ids(edge)), None) for edge_id, edge in edges.items()
+    }
     accepted_pairs: set[frozenset[str]] = set()
     for merge_id, merge in merges.items():
         canonical = merge.get("canonical_node_id")
         alias = merge.get("alias_node_id")
-        if canonical not in nodes or alias not in nodes or canonical == alias:
+        if not isinstance(canonical, str) or not isinstance(alias, str) or canonical not in nodes or alias not in nodes or canonical == alias:
             errors.append(f"Alias merge {merge_id}: canonical_node_id and alias_node_id must be distinct existing nodes.")
             continue
         if nodes[canonical].get("type") != nodes[alias].get("type"):
@@ -767,10 +835,16 @@ def validate_graph(graph: Any, index: dict[str, Any], previous_graph: Any = None
         if not string_value(merge.get("rationale")):
             errors.append(f"Alias merge {merge_id}: a human-readable rationale is required.")
         validate_evidence(merge.get("evidence"), f"alias merge {merge_id}", lookup, source_ids, errors)
-        node_sources = {item["source_id"] for node in (nodes[canonical], nodes[alias]) for item in node.get("evidence", []) if isinstance(item, dict)}
-        merge_sources = {item.get("source_id") for item in merge.get("evidence", []) if isinstance(item, dict)}
-        if len(node_sources) > 1 and not node_sources.issubset(merge_sources):
-            errors.append(f"Alias merge {merge_id}: cross-paper merge evidence must cover every source of both nodes; co-occurrence is insufficient.")
+        node_sources = {item["source_id"] for node in (nodes[canonical], nodes[alias]) for item in node.get("evidence", []) if isinstance(item, dict) and isinstance(item.get("source_id"), str)}
+        merge_sources = {item.get("source_id") for item in merge.get("evidence", []) if isinstance(item, dict) and isinstance(item.get("source_id"), str)}
+        validate_declared_sources(merge, f"Alias merge {merge_id}", node_sources, source_ids, errors)
+        if not node_sources.issubset(merge_sources):
+            errors.append(f"Alias merge {merge_id}: merge evidence must cover every source of both nodes; cross-paper merge evidence cannot be replaced by co-occurrence.")
+        if any(
+            not isinstance(item, dict) or item.get("strength") != "direct"
+            for item in merge.get("evidence", [])
+        ):
+            errors.append(f"Alias merge {merge_id}: every merge evidence item must have strength='direct'; otherwise record an unresolved conflict/non-merge.")
         accepted_pairs.add(frozenset((canonical, alias)))
     for node_id, node in nodes.items():
         merged_into = node.get("merged_into")
@@ -784,8 +858,15 @@ def validate_graph(graph: Any, index: dict[str, Any], previous_graph: Any = None
             errors.append(f"Conflict {conflict_id}: kind must be one of {sorted(CONFLICT_KINDS)}.")
         node_ids = conflict.get("node_ids", [])
         edge_ids = conflict.get("edge_ids", [])
-        if not isinstance(node_ids, list) or not isinstance(edge_ids, list) or (not node_ids and not edge_ids):
+        if not isinstance(node_ids, list) or not isinstance(edge_ids, list):
+            errors.append(f"Conflict {conflict_id}: node_ids and edge_ids must be lists.")
+            node_ids, edge_ids = [], []
+        elif not node_ids and not edge_ids:
             errors.append(f"Conflict {conflict_id}: provide node_ids and/or edge_ids identifying the unresolved objects.")
+        elif any(not isinstance(item, str) for item in node_ids + edge_ids):
+            errors.append(f"Conflict {conflict_id}: node_ids and edge_ids must contain only string record IDs.")
+            node_ids = [item for item in node_ids if isinstance(item, str)]
+            edge_ids = [item for item in edge_ids if isinstance(item, str)]
         elif any(item not in nodes for item in node_ids) or any(item not in edges for item in edge_ids):
             errors.append(f"Conflict {conflict_id}: referenced node or edge does not exist.")
         if conflict.get("kind") == "alias_non_merge":
@@ -798,13 +879,23 @@ def validate_graph(graph: Any, index: dict[str, Any], previous_graph: Any = None
         if not string_value(conflict.get("description")) or not string_value(conflict.get("status")):
             errors.append(f"Conflict {conflict_id}: description and status are required; conflicts are not silently resolved.")
         validate_evidence(conflict.get("evidence"), f"conflict {conflict_id}", lookup, source_ids, errors)
+        involved_sources = {
+            source for source in (
+                [node_source_map.get(item) for item in node_ids]
+                + [edge_source_map.get(item) for item in edge_ids]
+            ) if source is not None
+        }
+        conflict_sources = evidence_source_ids(conflict)
+        validate_declared_sources(conflict, f"Conflict {conflict_id}", involved_sources, source_ids, errors)
+        if not involved_sources.issubset(conflict_sources):
+            errors.append(f"Conflict {conflict_id}: evidence must cover every involved source; no conflict or non-merge may be one-sided.")
     for gap_id, gap in gaps.items():
         if gap.get("status") not in GAP_STATUSES:
             errors.append(f"Gap {gap_id}: status must be one of {sorted(GAP_STATUSES)}.")
         if not string_value(gap.get("description")):
             errors.append(f"Gap {gap_id}: description is required.")
         gap_sources = gap.get("source_ids")
-        if not isinstance(gap_sources, list) or any(source not in source_ids for source in gap_sources):
+        if not isinstance(gap_sources, list) or any(not isinstance(source, str) or source not in source_ids for source in gap_sources):
             errors.append(f"Gap {gap_id}: source_ids must contain only indexed sources.")
         validate_evidence(gap.get("evidence", []), f"gap {gap_id}", lookup, source_ids, errors, required=False)
     for change_id, change in changes.items():
@@ -813,41 +904,84 @@ def validate_graph(graph: Any, index: dict[str, Any], previous_graph: Any = None
         targets = change.get("target_ids", [])
         if not isinstance(targets, list) or any(not isinstance(target, str) for target in targets):
             errors.append(f"Change record {change_id}: target_ids must be a list of strings.")
-    if isinstance(previous_graph, dict):
-        old_nodes = {item.get("id"): item for item in previous_graph.get("nodes", []) if isinstance(item, dict)}
-        old_edges = {item.get("id"): item for item in previous_graph.get("edges", []) if isinstance(item, dict)}
-        for node_id, old in old_nodes.items():
-            new = nodes.get(node_id)
-            if new is None:
-                errors.append(f"Incremental update removed prior node {node_id}; retain stable identities.")
-            elif new.get("type") != old.get("type"):
-                errors.append(f"Incremental update changed type of prior node {node_id}; create a new node and conflict record instead.")
-            else:
+        elif any(target not in all_ids for target in targets):
+            errors.append(f"Change record {change_id}: every target_id must reference an existing graph record.")
+    if previous_graph is not None:
+        if not isinstance(previous_graph, dict):
+            errors.append("previous-graph root must be an object; no incremental comparison was guessed.")
+        else:
+            if graph.get("graph_id") != previous_graph.get("graph_id"):
+                errors.append("Incremental update changed graph_id; retain the original graph identity.")
+            for key in ("material", "sources"):
+                if graph.get(key) != previous_graph.get(key):
+                    errors.append(f"Incremental update changed {key}; corpus replacement is not an in-place graph update.")
+            for key in ("node_types", "predicates"):
+                old_declarations = previous_graph.get(key, {})
+                new_declarations = graph.get(key, {})
+                if isinstance(old_declarations, dict) and isinstance(new_declarations, dict):
+                    for name, declaration in old_declarations.items():
+                        if new_declarations.get(name) != declaration:
+                            errors.append(f"Incremental update removed or altered prior {key} declaration {name}.")
+            old_nodes = {item.get("id"): item for item in previous_graph.get("nodes", []) if isinstance(item, dict)}
+            old_edges = {item.get("id"): item for item in previous_graph.get("edges", []) if isinstance(item, dict)}
+            new_merge_ids = set(merges) - {
+                item.get("id") for item in previous_graph.get("alias_merges", []) if isinstance(item, dict)
+            }
+            for node_id, old in old_nodes.items():
+                new = nodes.get(node_id)
+                if new is None:
+                    errors.append(f"Incremental update removed prior node {node_id}; retain stable identities.")
+                    continue
+                if new.get("type") != old.get("type"):
+                    errors.append(f"Incremental update changed type of prior node {node_id}; create a new node and conflict record instead.")
+                for key in ("label", "aliases", "attributes", "source_id"):
+                    if new.get(key) != old.get(key):
+                        errors.append(f"Incremental update changed {key} of prior node {node_id}; create a new source-specific node instead.")
+                if new.get("merged_into") != old.get("merged_into"):
+                    allowed_merge = old.get("merged_into") is None and any(
+                        merge_id in new_merge_ids
+                        and merge.get("alias_node_id") == node_id
+                        and merge.get("canonical_node_id") == new.get("merged_into")
+                        for merge_id, merge in merges.items()
+                    )
+                    if not allowed_merge:
+                        errors.append(f"Incremental update changed merged_into of prior node {node_id} without a new accepted merge.")
                 old_evidence = [canonical_bytes(item).decode("utf-8") for item in old.get("evidence", [])]
                 new_evidence = [canonical_bytes(item).decode("utf-8") for item in new.get("evidence", [])]
-                if any(item not in new_evidence for item in old_evidence):
-                    errors.append(f"Incremental update removed or altered evidence on prior node {node_id}.")
-        for edge_id, old in old_edges.items():
-            new = edges.get(edge_id)
-            if new is None:
-                errors.append(f"Incremental update removed prior edge {edge_id}; retain stable identities.")
-            elif any(new.get(key) != old.get(key) for key in ("type", "predicate", "subject", "object", "direction")):
-                errors.append(f"Incremental update changed identity/direction of prior edge {edge_id}; add a new edge and conflict instead.")
-            else:
+                if new_evidence[:len(old_evidence)] != old_evidence:
+                    errors.append(f"Incremental update removed, reordered, or altered evidence on prior node {node_id}; evidence is append-only.")
+            for edge_id, old in old_edges.items():
+                new = edges.get(edge_id)
+                if new is None:
+                    errors.append(f"Incremental update removed prior edge {edge_id}; retain stable identities.")
+                    continue
+                if any(new.get(key) != old.get(key) for key in ("type", "predicate", "subject", "object", "direction", "conditions", "source_id")):
+                    errors.append(f"Incremental update changed identity/direction/conditions/scope of prior edge {edge_id}; add a new edge and conflict instead.")
                 old_evidence = [canonical_bytes(item).decode("utf-8") for item in old.get("evidence", [])]
                 new_evidence = [canonical_bytes(item).decode("utf-8") for item in new.get("evidence", [])]
-                if any(item not in new_evidence for item in old_evidence):
-                    errors.append(f"Incremental update removed or altered evidence on prior edge {edge_id}.")
-        for collection, current in (("alias_merges", merges), ("conflicts", conflicts), ("gaps", gaps), ("change_log", changes)):
-            old_records = {item.get("id") for item in previous_graph.get(collection, []) if isinstance(item, dict)}
-            missing = old_records - set(current)
-            if missing:
-                errors.append(f"Incremental update removed prior {collection} IDs: {sorted(missing)}.")
+                if new_evidence[:len(old_evidence)] != old_evidence:
+                    errors.append(f"Incremental update removed, reordered, or altered evidence on prior edge {edge_id}; evidence is append-only.")
+            for collection, current in (("alias_merges", merges), ("conflicts", conflicts), ("gaps", gaps)):
+                for old in previous_graph.get(collection, []):
+                    if not isinstance(old, dict):
+                        continue
+                    record_id = old.get("id")
+                    if record_id not in current:
+                        errors.append(f"Incremental update removed prior {collection} ID {record_id}.")
+                    elif canonical_bytes(current[record_id]) != canonical_bytes(old):
+                        errors.append(f"Incremental update altered prior {collection} record {record_id}; append a new record instead.")
+            old_changes = previous_graph.get("change_log", [])
+            current_changes = graph.get("change_log", [])
+            if isinstance(old_changes, list) and isinstance(current_changes, list):
+                if current_changes[:len(old_changes)] != old_changes:
+                    errors.append("Incremental update removed, reordered, or altered prior change_log records.")
+                if canonical_bytes(graph) != canonical_bytes(previous_graph) and len(current_changes) == len(old_changes):
+                    errors.append("Incremental update must append a change_log record explaining every new state.")
     evidence_sources = {
         item.get("source_id")
         for record in list(nodes.values()) + list(edges.values())
         for item in record.get("evidence", [])
-        if isinstance(item, dict)
+        if isinstance(item, dict) and isinstance(item.get("source_id"), str)
     }
     missing_coverage = sorted(source_ids - evidence_sources)
     if missing_coverage and (nodes or edges):
@@ -874,10 +1008,12 @@ def validate_graph(graph: Any, index: dict[str, Any], previous_graph: Any = None
 
 
 def evidence_item(index: dict[str, Any], source_id: str, paragraph_id: str, quote: str, attribution: str, strength: str) -> dict[str, Any]:
+    if not isinstance(source_id, str) or not isinstance(paragraph_id, str):
+        raise InputError("source_id and paragraph_id must be strings.")
     paragraph = paragraph_lookup(index).get((source_id, paragraph_id))
     if paragraph is None:
         raise InputError(f"Unknown source_id/paragraph_id pair: {source_id!r}/{paragraph_id!r}.")
-    if not quote.strip() or len(quote) > MAX_QUOTE_CHARS or quote not in paragraph["text"]:
+    if not isinstance(quote, str) or not quote.strip() or len(quote) > MAX_QUOTE_CHARS or quote not in paragraph["text"]:
         raise InputError(f"Quote must be a non-empty exact substring of at most {MAX_QUOTE_CHARS} characters from the selected paragraph.")
     if attribution not in ATTRIBUTIONS or strength not in STRENGTHS:
         raise InputError(f"attribution must be one of {sorted(ATTRIBUTIONS)} and strength one of {sorted(STRENGTHS)}.")
@@ -907,6 +1043,7 @@ def query_base(graph: dict[str, Any], query: dict[str, Any], position: int) -> d
         "uncertainties": [],
         "subgraph": {"nodes": [], "edges": []},
         "evidence": [],
+        "decision_evidence": [],
         "alias_merges": [],
         "conflicts": [],
     }
@@ -923,27 +1060,44 @@ def selected_result(
     edges = {item["id"]: item for item in graph["edges"]}
     node_ids &= set(nodes)
     edge_ids &= set(edges)
+    selected_merges: dict[str, dict[str, Any]] = {}
+    selected_conflicts: dict[str, dict[str, Any]] = {}
+    # Always include condition nodes referenced by selected edges. Decision records
+    # remain complete but do not broaden a source-scoped subgraph or evidence ledger.
     for edge_id in list(edge_ids):
-        node_ids.add(edges[edge_id]["subject"])
-        node_ids.add(edges[edge_id]["object"])
+        edge = edges[edge_id]
+        node_ids.add(edge["subject"])
+        node_ids.add(edge["object"])
+        node_ids.update(condition for condition in edge.get("conditions", []) if condition in nodes)
+    selected_merges = {
+        merge["id"]: merge for merge in graph.get("alias_merges", [])
+        if merge.get("canonical_node_id") in node_ids or merge.get("alias_node_id") in node_ids
+    }
+    selected_conflicts = {
+        conflict["id"]: conflict for conflict in graph.get("conflicts", [])
+        if set(conflict.get("node_ids", [])) & node_ids or set(conflict.get("edge_ids", [])) & edge_ids
+    }
     base["subgraph"] = {
         "nodes": sorted_records(nodes[node_id] for node_id in node_ids),
         "edges": sorted_records(edges[edge_id] for edge_id in edge_ids),
     }
+    base["alias_merges"] = sorted_records(selected_merges.values())
+    base["conflicts"] = sorted_records(selected_conflicts.values())
     ledger = []
-    for owner_kind, records in (("node", base["subgraph"]["nodes"]), ("edge", base["subgraph"]["edges"])):
+    for owner_kind, records in (
+        ("node", base["subgraph"]["nodes"]),
+        ("edge", base["subgraph"]["edges"]),
+    ):
         for record in records:
             for item in record.get("evidence", []):
                 ledger.append({"owner_kind": owner_kind, "owner_id": record["id"], **copy.deepcopy(item)})
     base["evidence"] = sorted(ledger, key=lambda item: (item["owner_kind"], item["owner_id"], item["source_id"], item["paragraph_id"], item["quote"]))
-    base["alias_merges"] = sorted_records(
-        item for item in graph.get("alias_merges", [])
-        if item.get("canonical_node_id") in node_ids or item.get("alias_node_id") in node_ids
-    )
-    base["conflicts"] = sorted_records(
-        item for item in graph.get("conflicts", [])
-        if set(item.get("node_ids", [])) & node_ids or set(item.get("edge_ids", [])) & edge_ids
-    )
+    decision_ledger = []
+    for owner_kind, records in (("alias_merge", base["alias_merges"]), ("conflict", base["conflicts"])):
+        for record in records:
+            for item in record.get("evidence", []):
+                decision_ledger.append({"owner_kind": owner_kind, "owner_id": record["id"], **copy.deepcopy(item)})
+    base["decision_evidence"] = sorted(decision_ledger, key=lambda item: (item["owner_kind"], item["owner_id"], item["source_id"], item["paragraph_id"], item["quote"]))
     uncertainties = list(extra_uncertainties or [])
     if base["conflicts"]:
         uncertainties.append("The returned subgraph touches an explicit conflict/non-merge record; do not collapse or reconcile it implicitly.")
@@ -1047,8 +1201,10 @@ def execute_query(graph: dict[str, Any], query: dict[str, Any], position: int) -
         if not isinstance(type_list, list) or any(not isinstance(item, str) for item in type_list):
             raise InputError(f"Query {query['id']}: node_types must be a list.")
         source_filter = query.get("source_id")
-        if source_filter is not None and not isinstance(source_filter, str):
-            raise InputError(f"Query {query['id']}: source_id must be a string when present.")
+        if source_filter is not None and not string_value(source_filter):
+            raise InputError(f"Query {query['id']}: source_id must be a non-empty string when present.")
+        if source_filter is not None and source_filter not in {item["source_id"] for item in graph["sources"]}:
+            return selected_result(base, graph, set(), set(), [f"Source {source_filter!r} is absent from the indexed corpus."])
         needle = text.casefold()
         matches = set()
         for node_id, node in nodes.items():
@@ -1101,7 +1257,8 @@ def execute_query_file(graph: dict[str, Any], query_root: Any) -> list[dict[str,
 
 def export_graph(graph: dict[str, Any], index: dict[str, Any]) -> dict[str, Any]:
     exported = {
-        "format": "evidence-graph-export-1.0",
+        "format": "evidence-graph-export-2.0",
+        "tool_version": TOOL_VERSION,
         "graph_id": graph["graph_id"],
         "material": copy.deepcopy(graph["material"]),
         "sources": sorted(copy.deepcopy(graph["sources"]), key=lambda item: item["source_id"]),
@@ -1120,6 +1277,33 @@ def export_graph(graph: dict[str, Any], index: dict[str, Any]) -> dict[str, Any]
             "No pixel, supplement, or unavailable raw-data claims are exported.",
         ],
     }
+    exported_nodes = {item["id"]: item for item in exported["nodes"]}
+    exported_edges = {item["id"]: item for item in exported["edges"]}
+    for node in exported["nodes"]:
+        sources = sorted(evidence_source_ids(node))
+        if len(sources) == 1:
+            node.setdefault("source_id", sources[0])
+    for edge in exported["edges"]:
+        sources = sorted(evidence_source_ids(edge))
+        if len(sources) == 1:
+            edge.setdefault("source_id", sources[0])
+    for merge in exported["alias_merges"]:
+        involved = {
+            exported_nodes[node_id].get("source_id")
+            for node_id in (merge.get("canonical_node_id"), merge.get("alias_node_id"))
+            if node_id in exported_nodes
+        }
+        merge.setdefault("source_ids", sorted(source for source in involved if source))
+    for conflict in exported["conflicts"]:
+        involved = {
+            exported_nodes[node_id].get("source_id")
+            for node_id in conflict.get("node_ids", []) if node_id in exported_nodes
+        }
+        involved.update(
+            exported_edges[edge_id].get("source_id")
+            for edge_id in conflict.get("edge_ids", []) if edge_id in exported_edges
+        )
+        conflict.setdefault("source_ids", sorted(source for source in involved if source))
     ledger = []
     for owner_kind, records in (("node", exported["nodes"]), ("edge", exported["edges"]), ("alias_merge", exported["alias_merges"]), ("conflict", exported["conflicts"])):
         for record in records:
@@ -1127,6 +1311,484 @@ def export_graph(graph: dict[str, Any], index: dict[str, Any]) -> dict[str, Any]
                 ledger.append({"owner_kind": owner_kind, "owner_id": record["id"], **copy.deepcopy(evidence)})
     exported["evidence_ledger"] = sorted(ledger, key=lambda item: (item["owner_kind"], item["owner_id"], item["source_id"], item["paragraph_id"], item["quote"]))
     return exported
+
+
+def normalize_patch_evidence(record: dict[str, Any], owner: str, index: dict[str, Any]) -> None:
+    if "evidence" not in record:
+        return
+    evidence = record.get("evidence")
+    if not isinstance(evidence, list):
+        raise InputError(f"{owner}: evidence must be a list.")
+    normalized = []
+    for position, item in enumerate(evidence):
+        label = f"{owner}.evidence[{position}]"
+        if not isinstance(item, dict) or not set(item) <= EVIDENCE_KEYS:
+            raise InputError(f"{label}: use only the seven declared evidence fields; PDF page fields are not accepted.")
+        for key in ("source_id", "paragraph_id", "quote", "attribution", "strength"):
+            if key not in item:
+                raise InputError(f"{label}: missing {key}.")
+        expected = evidence_item(
+            index, item["source_id"], item["paragraph_id"], item["quote"],
+            item["attribution"], item["strength"],
+        )
+        for key in ("paragraph_sha256", "quote_sha256"):
+            if key in item and item[key] != expected[key]:
+                raise InputError(f"{label}: supplied {key} does not match the exact source text.")
+        normalized.append(expected)
+    record["evidence"] = normalized
+
+
+def apply_graph_patch(
+    previous: dict[str, Any], patch: Any, previous_sha256: str, index: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    if not isinstance(previous, dict) or not isinstance(patch, dict):
+        raise InputError("Previous graph and patch must both be JSON objects.")
+    allowed_keys = set(PATCH_COLLECTIONS) | {"base_graph_sha256"}
+    if set(patch) - allowed_keys:
+        raise InputError(f"Patch contains unsupported keys {sorted(set(patch) - allowed_keys)}.")
+    if patch.get("base_graph_sha256") != previous_sha256:
+        raise InputError("Patch base_graph_sha256 is stale or missing; re-read the previous graph and rebuild the patch.")
+    graph = copy.deepcopy(previous)
+    added: dict[str, list[str]] = {}
+    for collection in PATCH_COLLECTIONS:
+        records = patch.get(collection, [])
+        if not isinstance(records, list) or any(not isinstance(record, dict) for record in records):
+            raise InputError(f"Patch {collection} must be a list of objects.")
+        existing = {
+            item.get("id") for item in graph.get(collection, []) if isinstance(item, dict)
+        }
+        additions = copy.deepcopy(records)
+        for position, record in enumerate(additions):
+            owner = f"patch.{collection}[{position}]"
+            if not isinstance(record.get("id"), str):
+                raise InputError(f"{owner}: a stable string id is required.")
+            if record["id"] in existing:
+                raise InputError(f"{owner}: ID {record['id']} already exists; updates are append-only.")
+            existing.add(record["id"])
+            if collection in {"nodes", "edges"} and not string_value(record.get("source_id")):
+                raise InputError(f"{owner}: explicit source_id is required for every v2 node/edge.")
+            if collection in {"alias_merges", "conflicts"} and "source_ids" not in record:
+                raise InputError(f"{owner}: explicit source_ids decision scope is required in v2.")
+            if collection != "change_log":
+                normalize_patch_evidence(record, owner, index)
+        graph.setdefault(collection, []).extend(additions)
+        added[collection] = [record["id"] for record in additions]
+    substantive_additions = [
+        record_id for collection in PATCH_COLLECTIONS if collection != "change_log"
+        for record_id in added[collection]
+    ]
+    if not substantive_additions:
+        raise InputError("Patch must add at least one node, edge, merge, conflict, or gap; a change-log-only patch is not a graph update.")
+    node_map = {item.get("id"): item for item in graph.get("nodes", []) if isinstance(item, dict)}
+    for merge in graph.get("alias_merges", [])[-len(added["alias_merges"]):] if added["alias_merges"] else []:
+        alias = node_map.get(merge.get("alias_node_id"))
+        canonical_id = merge.get("canonical_node_id")
+        if alias is not None:
+            if alias.get("merged_into") not in {None, canonical_id}:
+                raise InputError(f"Alias merge {merge['id']} conflicts with the alias node's existing merged_into value.")
+            alias["merged_into"] = canonical_id
+    change_id = "h:apply-" + sha256_text(previous_sha256 + canonical_bytes(patch).decode("utf-8"))[:16]
+    if any(item.get("id") == change_id for item in graph.get("change_log", []) if isinstance(item, dict)):
+        raise InputError(f"Deterministic apply change ID {change_id} already exists; do not reapply the same patch.")
+    graph.setdefault("change_log", []).append({
+        "id": change_id,
+        "action": "apply_patch",
+        "target_ids": sorted(substantive_additions),
+        "description": "Applied an append-only source-scoped patch after verifying the exact previous graph hash.",
+    })
+    return graph, {"added_ids": added, "change_id": change_id}
+
+
+def apply_command(args: argparse.Namespace, index: dict[str, Any]) -> int:
+    previous_path = resolved(args.previous_graph)
+    graph_path = resolved(args.graph)
+    output_dir = resolved(args.output)
+    previous_sha256 = sha256_file(previous_path)
+    status: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "tool_version": TOOL_VERSION,
+        "previous_graph_path": str(previous_path),
+        "previous_graph_sha256": previous_sha256,
+        "graph_path": str(graph_path),
+        "status": "failed",
+        "valid": False,
+    }
+    if graph_path == previous_path:
+        raise InputError("apply requires distinct --graph and --previous-graph paths; the prior snapshot is never overwritten.")
+    if graph_path.exists():
+        raise InputError(f"Refusing to overwrite apply target {graph_path}; choose a new versioned graph path.")
+    previous = read_json(previous_path)
+    previous_report = validate_graph(previous, index)
+    if not previous_report["valid"]:
+        previous_report["errors"] = ["Previous graph is invalid: " + item for item in previous_report["errors"]]
+        write_json(output_dir / "validation.json", previous_report)
+        status["errors"] = previous_report["errors"]
+        write_json(output_dir / "apply-status.json", status)
+        return 2
+    try:
+        graph, details = apply_graph_patch(previous, read_json(resolved(args.patch)), previous_sha256, index)
+    except InputError as exc:
+        status["errors"] = [str(exc)]
+        write_json(output_dir / "apply-status.json", status)
+        return 2
+    report = validate_graph(graph, index, previous)
+    report["prospective_graph_canonical_sha256"] = sha256_text(canonical_bytes(graph).decode("utf-8"))
+    write_json(output_dir / "validation.json", report)
+    status.update(details)
+    if not report["valid"]:
+        status["validation"] = report
+        status["errors"] = report["errors"]
+        write_json(output_dir / "apply-status.json", status)
+        return 2
+    write_json(graph_path, graph)
+    report["graph_sha256"] = sha256_file(graph_path)
+    write_json(output_dir / "validation.json", report)
+    status["validation"] = report
+    status["graph_sha256"] = report["graph_sha256"]
+    status["status"] = "applied"
+    status["valid"] = True
+    status["retained_prior_ids"] = {
+        collection: len(previous.get(collection, [])) for collection in PATCH_COLLECTIONS
+    }
+    write_json(output_dir / "apply-status.json", status)
+    write_json(output_dir / "material-index.json", index)
+    return 0
+
+
+def case_output_contract(case: dict[str, Any]) -> Any:
+    if "output_contract" in case:
+        return case.get("output_contract")
+    for container in ("task", "case"):
+        nested = case.get(container)
+        if isinstance(nested, dict) and "output_contract" in nested:
+            return nested.get("output_contract")
+    return None
+
+
+def contract_type(spec: Any) -> str:
+    if isinstance(spec, dict):
+        declared = spec.get("type")
+        if isinstance(declared, str):
+            return declared.lower()
+        if "properties" in spec or "fields" in spec:
+            return "object"
+        return "object"
+    if isinstance(spec, list):
+        return "array"
+    if isinstance(spec, bool):
+        return "boolean"
+    if isinstance(spec, int):
+        return "integer"
+    if isinstance(spec, float):
+        return "number"
+    if spec is None:
+        return "null"
+    if isinstance(spec, str):
+        lowered = spec.strip().lower()
+        aliases = {"str": "string", "dict": "object", "list": "array", "bool": "boolean", "int": "integer", "float": "number"}
+        return aliases.get(lowered, lowered if lowered in {"string", "object", "array", "boolean", "number", "integer", "null"} else "string")
+    return "unknown"
+
+
+def contract_properties(spec: Any) -> dict[str, Any]:
+    if not isinstance(spec, dict):
+        return {}
+    if isinstance(spec.get("properties"), dict):
+        return spec["properties"]
+    if isinstance(spec.get("fields"), dict):
+        return spec["fields"]
+    if "type" in spec:
+        return {}
+    return spec
+
+
+def contract_default(spec: Any) -> Any:
+    kind = contract_type(spec)
+    if kind == "object":
+        return {key: contract_default(value) for key, value in contract_properties(spec).items()}
+    if kind == "array":
+        return []
+    if kind == "boolean":
+        return False
+    if kind in {"number", "integer"}:
+        return None  # No invented zero-valued scientific result; populate before finalization.
+    if kind == "null":
+        return None
+    if isinstance(spec, dict) and isinstance(spec.get("enum"), list) and "partial" in spec["enum"]:
+        return "partial"
+    return ""
+
+
+def check_contract_value(value: Any, spec: Any, path: str, errors: list[str]) -> None:
+    kind = contract_type(spec)
+    valid = {
+        "string": isinstance(value, str),
+        "object": isinstance(value, dict),
+        "array": isinstance(value, list),
+        "boolean": isinstance(value, bool),
+        "number": isinstance(value, (int, float)) and not isinstance(value, bool),
+        "integer": isinstance(value, int) and not isinstance(value, bool),
+        "null": value is None,
+        "any": True,
+        "unknown": False,
+    }.get(kind, False)
+    if not valid:
+        errors.append(f"{path}: expected {kind}, found {type(value).__name__}.")
+        return
+    if isinstance(spec, dict) and isinstance(spec.get("enum"), list) and value not in spec["enum"]:
+        errors.append(f"{path}: value is not in the contract enum {spec['enum']}.")
+    if kind == "object":
+        for key, child_spec in contract_properties(spec).items():
+            child_path = f"{path}.{key}"
+            if not isinstance(value, dict) or key not in value:
+                errors.append(f"{child_path}: original output_contract field is missing.")
+            else:
+                check_contract_value(value[key], child_spec, child_path, errors)
+    elif kind == "array" and isinstance(spec, dict) and "items" in spec:
+        for position, item in enumerate(value):
+            check_contract_value(item, spec["items"], f"{path}[{position}]", errors)
+
+
+def check_result_contract(result: Any, contract: Any) -> list[str]:
+    errors: list[str] = []
+    if isinstance(contract, list) and all(isinstance(item, str) for item in contract):
+        contract = {item: {"type": "any"} for item in contract}
+    if not isinstance(result, dict):
+        return ["result.json root must be an object."]
+    if not isinstance(contract, dict):
+        return ["case output_contract must be an object (or a list of field names); no field names were inferred."]
+    if (isinstance(contract.get("properties"), dict) or isinstance(contract.get("fields"), dict)):
+        check_contract_value(result, contract, "$", errors)
+    else:
+        for key, spec in contract.items():
+            if key not in result:
+                errors.append(f"$.{key}: original output_contract field is missing.")
+            else:
+                check_contract_value(result[key], spec, f"$.{key}", errors)
+    return errors
+
+
+def init_result_command(args: argparse.Namespace) -> int:
+    case_path = resolved(args.case)
+    output_dir = resolved(args.output)
+    result_path = output_dir / "result.json"
+    if result_path.exists():
+        raise InputError(f"Refusing to overwrite existing partial result {result_path}; update it explicitly and preserve its contract fields.")
+    case = read_json(case_path)
+    initialization_errors: list[str] = []
+    if not isinstance(case, dict):
+        raise InputError("case.json root must be an object; no result was fabricated.")
+    case_id = string_value(case.get("case_id"))
+    if case_id is None:
+        initialization_errors.append("case.json lacks a non-empty root case_id.")
+        case_id = ""
+    contract = case_output_contract(case)
+    if contract is None:
+        initialization_errors.append("case.json lacks output_contract; only the minimal honest partial envelope was created.")
+        result: dict[str, Any] = {}
+    elif isinstance(contract, list) and all(isinstance(item, str) for item in contract):
+        result = {item: "" for item in contract}
+    elif isinstance(contract, dict):
+        result = contract_default(contract)
+    else:
+        initialization_errors.append("output_contract is not a supported object/field-list; only the minimal partial envelope was created.")
+        result = {}
+    result["case_id"] = case_id
+    result["status"] = "partial"
+    for key in ("sources", "uncertainties", "errors", "change_records"):
+        if not isinstance(result.get(key), list):
+            result[key] = []
+    if not isinstance(result.get("artifacts"), dict):
+        result["artifacts"] = {}
+    result["uncertainties"].append("Partial result initialized before graph population and executed queries; replace this note with exact remaining limits when finalizing.")
+    result["errors"].extend(initialization_errors)
+    write_json(result_path, result)
+    report = {
+        "tool_version": TOOL_VERSION,
+        "case_path": str(case_path),
+        "result_path": str(result_path),
+        "status": "partial",
+        "contract_present": contract is not None,
+        "initialization_errors": initialization_errors,
+        "note": "All recognized original output_contract fields are present with neutral placeholders; numeric values remain null until read from evidence.",
+    }
+    write_json(output_dir / "contract-report.json", report)
+    return 2 if initialization_errors else 0
+
+
+def finalize_command(
+    args: argparse.Namespace, index: dict[str, Any], graph: Any, report: dict[str, Any], graph_path: Path
+) -> int:
+    output_dir = resolved(args.output)
+    result_path = resolved(args.result)
+    case_path = resolved(args.case)
+    errors = list(report["errors"])
+    graph_sha256 = sha256_file(graph_path)
+    report["graph_sha256"] = graph_sha256
+    write_json(output_dir / "validation.json", report)
+    write_json(output_dir / "material-index.json", index)
+    if isinstance(graph, dict):
+        for collection in ("nodes", "edges"):
+            for record in graph.get(collection, []):
+                if not string_value(record.get("source_id")):
+                    errors.append(f"Final v2 {collection} record {record.get('id')!r} lacks explicit source_id; use apply or add the evidenced scope.")
+        for collection in ("alias_merges", "conflicts"):
+            for record in graph.get(collection, []):
+                if "source_ids" not in record:
+                    errors.append(f"Final v2 {collection} record {record.get('id')!r} lacks explicit source_ids decision scope.")
+        if not graph.get("nodes") or not graph.get("edges"):
+            errors.append("Final graph must contain substantive nodes and edges; an initialized empty graph is not a completed case.")
+        if set(report.get("source_coverage", [])) != {item["source_id"] for item in index["sources"]}:
+            errors.append("Final substantive node/edge evidence must cover both independent papers.")
+    else:
+        graph = {}
+    case = read_json(case_path)
+    result = read_json(result_path)
+    contract = case_output_contract(case) if isinstance(case, dict) else None
+    if contract is None:
+        errors.append("The original case output_contract is missing; finalization cannot claim contract compliance.")
+    else:
+        errors.extend(check_result_contract(result, contract))
+    actual_case_id = string_value(case.get("case_id")) if isinstance(case, dict) else None
+    if not isinstance(result, dict) or result.get("case_id") != actual_case_id or actual_case_id is None:
+        errors.append("result.json case_id must exactly match the non-empty root case_id in case.json.")
+    if not isinstance(result, dict) or not string_value(result.get("status")):
+        errors.append("result.json must retain an honest non-empty status, including partial when limits remain.")
+    if isinstance(result, dict):
+        if not isinstance(result.get("artifacts"), dict):
+            errors.append("Standard result artifacts must be an object so actual artifact hashes cannot be ambiguous.")
+        for key in ("sources", "change_records", "uncertainties"):
+            if not isinstance(result.get(key), list):
+                errors.append(f"Standard result {key} must be a list; preserve the initialized envelope type.")
+    summary_path = resolved(args.query_summary) if getattr(args, "query_summary", None) else output_dir / "query-results.json"
+    query_results: list[dict[str, Any]] = []
+    try:
+        summary = read_json(summary_path)
+        if not isinstance(summary, dict):
+            raise InputError("query-results.json root must be an object.")
+        if summary.get("graph_sha256") != graph_sha256:
+            errors.append("Executed queries are not bound to the current graph bytes; rerun query after the last graph edit.")
+        if summary.get("material_sha256") != index["material_sha256"]:
+            errors.append("Executed queries are not bound to the current material.json.")
+        names = summary.get("result_files")
+        if not isinstance(names, list) or summary.get("query_count") != len(names):
+            errors.append("Query summary count/result_files are inconsistent.")
+            names = []
+        artifact_hashes = {
+            item.get("path"): item.get("sha256")
+            for item in summary.get("result_artifacts", []) if isinstance(item, dict)
+        } if isinstance(summary.get("result_artifacts", []), list) else {}
+        for name in names:
+            if not isinstance(name, str) or Path(name).name != name or not name.endswith(".json"):
+                errors.append(f"Unsafe or invalid query result filename {name!r}.")
+                continue
+            path = summary_path.parent / name
+            item = read_json(path)
+            if artifact_hashes.get(name) != sha256_file(path):
+                errors.append(f"Query result {name} is missing a matching v2 SHA-256 binding.")
+            if not isinstance(item, dict) or item.get("graph_id") != graph.get("graph_id"):
+                errors.append(f"Query result {name} is not a valid result for this graph.")
+                continue
+            if not isinstance(item.get("evidence"), list) or any(not isinstance(evidence, dict) for evidence in item.get("evidence", [])):
+                errors.append(f"Query result {name} has malformed evidence; rerun the query instead of editing it.")
+                continue
+            query_results.append(item)
+        substantive_evidence = [
+            evidence for item in query_results for evidence in item.get("evidence", [])
+            if evidence.get("owner_kind") in {"node", "edge"}
+        ]
+        query_sources = {item.get("source_id") for item in substantive_evidence if isinstance(item.get("source_id"), str)}
+        evidence_query_count = sum(
+            any(evidence.get("owner_kind") in {"node", "edge"} for evidence in item.get("evidence", []))
+            for item in query_results
+        )
+        if len(query_results) < 3:
+            errors.append("Fewer than three queries actually executed with readable per-query results.")
+        if evidence_query_count < 2:
+            errors.append("At least two executed queries must return substantive node/edge evidence; one honest negative probe is allowed.")
+        if query_sources != {item["source_id"] for item in index["sources"]}:
+            errors.append("Executed positive query evidence must cover both independent papers.")
+        if not summary.get("case_query_requirements_met"):
+            errors.append("query-results.json marks the case query requirements incomplete; add real evidence-bearing queries rather than renaming empty probes.")
+    except (ReadWriteError, InputError) as exc:
+        summary = {}
+        errors.append(f"Cannot verify executed queries: {exc}")
+    if report["valid"]:
+        exported = export_graph(graph, index)
+        write_json(output_dir / "graph.json", graph)
+        write_json(output_dir / "graph-export.json", exported)
+        write_json(output_dir / "export-status.json", {
+            "status": "exported",
+            "path": str(output_dir / "graph-export.json"),
+            "editable_graph_path": str(output_dir / "graph.json"),
+            "node_count": len(exported["nodes"]),
+            "edge_count": len(exported["edges"]),
+            "evidence_count": len(exported["evidence_ledger"]),
+            "graphml": "not implemented; readable JSON is the supported lossless export",
+        })
+    finalization: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "tool_version": TOOL_VERSION,
+        "status": "failed",
+        "valid": False,
+        "case_id": actual_case_id,
+        "result_path": str(result_path),
+        "graph_path": str(graph_path),
+        "graph_sha256": graph_sha256,
+        "query_summary_path": str(summary_path),
+        "errors": list(dict.fromkeys(errors)),
+    }
+    if errors:
+        write_json(output_dir / "finalization.json", finalization)
+        return 2
+    artifacts = copy.deepcopy(result.get("artifacts", {}))
+    artifact_paths = {
+        "graph": output_dir / "graph.json",
+        "graph_export": output_dir / "graph-export.json",
+        "material_index": output_dir / "material-index.json",
+        "validation": output_dir / "validation.json",
+        "query_summary": summary_path,
+    }
+    artifacts.update({
+        key: {"path": str(path), "sha256": sha256_file(path)}
+        for key, path in artifact_paths.items()
+    })
+    artifacts["queries"] = [
+        {
+            "path": str(summary_path.parent / name),
+            "sha256": sha256_file(summary_path.parent / name),
+            "query_id": item.get("query_id"),
+            "status": item.get("status"),
+        }
+        for name, item in zip(summary["result_files"], query_results)
+    ]
+    result["sources"] = source_catalog(index)
+    result["artifacts"] = artifacts
+    result["change_records"] = copy.deepcopy(graph.get("change_log", []))
+    if not isinstance(result.get("uncertainties"), list):
+        result["uncertainties"] = []
+    limits = list(index.get("warnings", [])) + [
+        f"{gap.get('status')}: {gap.get('description')}" for gap in graph.get("gaps", [])
+    ]
+    result["uncertainties"] = list(dict.fromkeys(result["uncertainties"] + limits))
+    post_errors = check_result_contract(result, contract)
+    if post_errors:
+        finalization["errors"] = post_errors
+        finalization["errors"].append("Standard final metadata did not satisfy the original field shapes; populate the contract explicitly and rerun finalize.")
+        write_json(output_dir / "finalization.json", finalization)
+        return 2
+    if result["status"] == "partial" and not result["uncertainties"]:
+        finalization["errors"] = ["A partial result must state its exact remaining uncertainty or graph gap."]
+        write_json(output_dir / "finalization.json", finalization)
+        return 2
+    write_json(result_path, result)
+    finalization["valid"] = True
+    finalization["status"] = "finalized_partial" if result["status"] == "partial" else "finalized"
+    finalization["result_sha256"] = sha256_file(result_path)
+    finalization["query_count"] = len(query_results)
+    finalization["source_coverage"] = sorted(report["source_coverage"])
+    write_json(output_dir / "finalization.json", finalization)
+    return 0
 
 
 def add_common_material_graph(parser: argparse.ArgumentParser) -> None:
@@ -1137,18 +1799,31 @@ def add_common_material_graph(parser: argparse.ArgumentParser) -> None:
 
 def make_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Agent-populated literature graphs with exact paragraph evidence.")
-    parser.add_argument("--version", action="version", version="evidence-graph 1.0")
+    parser.add_argument("--version", action="version", version=f"evidence-graph {TOOL_VERSION}")
     subparsers = parser.add_subparsers(dest="command", required=True)
+    result_init_parser = subparsers.add_parser("init-result", help="Create an honest partial result containing every original output_contract field.")
+    result_init_parser.add_argument("--case", required=True, help="Path to the actual case.json.")
+    result_init_parser.add_argument("--output", required=True, help="Output directory; result.json must not already exist.")
     init_parser = subparsers.add_parser("init", help="Index literal paragraphs and create a new empty graph.")
     add_common_material_graph(init_parser)
     validate_parser = subparsers.add_parser("validate", help="Validate a graph and optionally check incremental identity preservation.")
     add_common_material_graph(validate_parser)
     validate_parser.add_argument("--previous-graph", help="Optional prior graph; existing identities and evidence must be preserved.")
+    apply_parser = subparsers.add_parser("apply", help="Transactionally append a source-scoped patch to a hash-bound prior graph.")
+    add_common_material_graph(apply_parser)
+    apply_parser.add_argument("--previous-graph", required=True, help="Prior graph snapshot; never overwritten.")
+    apply_parser.add_argument("--patch", required=True, help="JSON patch with base_graph_sha256 and record additions.")
     query_parser = subparsers.add_parser("query", help="Execute a JSON query list and write one evidence-bearing result per query.")
     add_common_material_graph(query_parser)
     query_parser.add_argument("--query", required=True, help="Path to the JSON query list.")
     export_parser = subparsers.add_parser("export", help="Validate and export readable deterministic JSON.")
     add_common_material_graph(export_parser)
+    finalize_parser = subparsers.add_parser("finalize", help="Verify original result fields, graph-bound queries, and both-paper coverage; export final artifacts.")
+    add_common_material_graph(finalize_parser)
+    finalize_parser.add_argument("--case", required=True, help="Path to the actual case.json with case_id/output_contract.")
+    finalize_parser.add_argument("--result", required=True, help="Agent-updated result.json; never replaces the original contract.")
+    finalize_parser.add_argument("--query-summary", help="Defaults to OUTPUT/query-results.json.")
+    finalize_parser.add_argument("--previous-graph", help="Optional prior snapshot for the final append-only increment check.")
     evidence_parser = subparsers.add_parser("evidence", help="Create one exact evidence object with required hashes.")
     evidence_parser.add_argument("--material", required=True)
     evidence_parser.add_argument("--output", required=True, help="Directory for evidence-item.json.")
@@ -1161,9 +1836,13 @@ def make_parser() -> argparse.ArgumentParser:
 
 
 def run_command(args: argparse.Namespace) -> int:
+    if args.command == "init-result":
+        return init_result_command(args)
     material_path = resolved(args.material)
     output_dir = resolved(args.output)
     index = build_material_index(material_path)
+    if args.command == "apply":
+        return apply_command(args, index)
     if args.command == "evidence":
         item = evidence_item(index, args.source_id, args.paragraph_id, args.quote, args.attribution, args.strength)
         write_json(output_dir / "evidence-item.json", item)
@@ -1177,7 +1856,9 @@ def run_command(args: argparse.Namespace) -> int:
         write_json(output_dir / "material-index.json", index)
         write_json(output_dir / "init-status.json", {
             "status": "initialized_empty_graph",
+            "tool_version": TOOL_VERSION,
             "graph_path": str(graph_path),
+            "graph_sha256": sha256_file(graph_path),
             "material_index_path": str(output_dir / "material-index.json"),
             "sources": [item["source_id"] for item in index["sources"]],
             "paragraph_count": len(index["paragraphs"]),
@@ -1188,6 +1869,9 @@ def run_command(args: argparse.Namespace) -> int:
     graph = read_json(graph_path)
     previous = read_json(resolved(args.previous_graph)) if getattr(args, "previous_graph", None) else None
     report = validate_graph(graph, index, previous)
+    report["graph_sha256"] = sha256_file(graph_path)
+    if args.command == "finalize":
+        return finalize_command(args, index, graph, report, graph_path)
     if args.command == "validate":
         write_json(output_dir / "validation.json", report)
         return 0 if report["valid"] else 2
@@ -1200,18 +1884,46 @@ def run_command(args: argparse.Namespace) -> int:
         results = execute_query_file(graph, query_root)
         for position, result in enumerate(results, 1):
             write_json(output_dir / f"query-{position:02d}.json", result)
+        substantive_evidence = [
+            evidence for result in results for evidence in result.get("evidence", [])
+            if evidence.get("owner_kind") in {"node", "edge"}
+        ]
+        query_sources = {item.get("source_id") for item in substantive_evidence if isinstance(item.get("source_id"), str)}
+        required_sources = {item["source_id"] for item in index["sources"]}
+        evidence_query_count = sum(
+            any(evidence.get("owner_kind") in {"node", "edge"} for evidence in result.get("evidence", []))
+            for result in results
+        )
+        requirements = {
+            "at_least_three_executed": len(results) >= 3,
+            "at_least_two_with_substantive_evidence": evidence_query_count >= 2,
+            "both_papers_in_substantive_query_evidence": query_sources == required_sources,
+        }
+        result_files = [f"query-{position:02d}.json" for position in range(1, len(results) + 1)]
         summary = {
             "schema_version": SCHEMA_VERSION,
-            "status": "completed",
+            "tool_version": TOOL_VERSION,
+            "status": "completed" if all(requirements.values()) else "incomplete_case_query_set",
             "graph_path": str(graph_path),
+            "graph_sha256": sha256_file(graph_path),
+            "material_sha256": index["material_sha256"],
+            "paragraph_index_sha256": index["paragraph_index_sha256"],
             "query_path": str(query_path),
             "query_sha256": sha256_file(query_path),
             "query_count": len(results),
             "at_least_three_queries": len(results) >= 3,
-            "result_files": [f"query-{position:02d}.json" for position in range(1, len(results) + 1)],
+            "evidence_bearing_query_count": evidence_query_count,
+            "query_source_coverage": sorted(source for source in query_sources if source),
+            "missing_query_source_coverage": sorted(required_sources - query_sources),
+            "case_query_requirements": requirements,
+            "case_query_requirements_met": all(requirements.values()),
+            "result_files": result_files,
+            "result_artifacts": [
+                {"path": name, "sha256": sha256_file(output_dir / name)} for name in result_files
+            ],
             "statuses": {result["query_id"]: result["status"] for result in results},
             "empty_or_uncertain_queries": [result["query_id"] for result in results if result["status"] in {"empty", "uncertain"}],
-            "note": "Every per-query file contains a subgraph and exact evidence; empty/uncertain results are successful honest query outcomes.",
+            "note": "Every per-query file contains a subgraph and exact evidence; empty/uncertain results are honest outcomes, but finalize rejects an incomplete case query set.",
         }
         write_json(output_dir / "query-results.json", summary)
         return 0

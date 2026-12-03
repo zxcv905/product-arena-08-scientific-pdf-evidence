@@ -1,37 +1,51 @@
 # Evidence Graph CLI guide
 
-This guide describes `scripts/evidence_graph.py`, version `1.0`. The implementation uses only the Python 3.10+ standard library. It does not install packages, access a network, use credentials, extract facts, or infer alias identity. All scientific structuring is performed by the agent after reading the sources.
+This guide describes `scripts/evidence_graph.py`, CLI workflow version `2.0` (backward-compatible graph schema `1.0`). The implementation uses only the Python 3.10+ standard library. It does not install packages, access a network, use credentials, extract facts, or infer alias identity. All scientific structuring is performed by the agent after reading the sources.
 
 ## 1. Invocation and files
 
 Use the installed path `/skills/weekly-skill/scripts/evidence_graph.py`; in a working copy, replace it with the absolute path to this Skill's script. Every command takes explicit input and output paths, so the current working directory is irrelevant.
 
 ```bash
+python /skills/weekly-skill/scripts/evidence_graph.py init-result \
+  --case /input/case.json \
+  --output /app/output
+
 python /skills/weekly-skill/scripts/evidence_graph.py init \
   --material /input/material.json \
-  --graph /app/work/graph.json \
+  --graph /app/work/graph.00.json \
+  --output /app/output
+
+python /skills/weekly-skill/scripts/evidence_graph.py apply \
+  --material /input/material.json \
+  --previous-graph /app/work/graph.00.json \
+  --graph /app/work/graph.01.json \
+  --patch /app/work/population.patch.json \
   --output /app/output
 
 python /skills/weekly-skill/scripts/evidence_graph.py validate \
   --material /input/material.json \
-  --graph /app/work/graph.json \
+  --graph /app/work/graph.01.json \
   --output /app/output
 
 python /skills/weekly-skill/scripts/evidence_graph.py query \
   --material /input/material.json \
-  --graph /app/work/graph.json \
+  --graph /app/work/graph.01.json \
   --query /app/work/queries.json \
   --output /app/output
 
-python /skills/weekly-skill/scripts/evidence_graph.py export \
+python /skills/weekly-skill/scripts/evidence_graph.py finalize \
+  --case /input/case.json \
   --material /input/material.json \
-  --graph /app/work/graph.json \
+  --graph /app/work/graph.01.json \
+  --result /app/output/result.json \
+  --query-summary /app/output/query-results.json \
   --output /app/output
 ```
 
-All paths may be absolute or relative, but absolute paths are recommended. `--material` is the actual supplied `material.json`; `--graph` is the editable graph; `--query` is a JSON list of queries; `--output` is a directory created as needed. `init` writes `material-index.json`, `init-status.json`, and the new graph. `validate` writes `validation.json`. `query` writes `query-results.json` and one `query-NN.json` per query. `export` writes `graph-export.json`, `export-status.json`, and a delivery copy of the editable graph at `output/graph.json`.
+All paths may be absolute or relative, but absolute paths are recommended. `--material` is the actual supplied `material.json`; `--graph` is the editable graph; `--query` is a JSON list of queries; `--output` is a directory created as needed. `init-result` writes a non-overwriting partial `result.json` and `contract-report.json`. `init` writes `material-index.json`, `init-status.json` (including the base graph SHA-256), and the new graph. `apply` writes `apply-status.json`, `validation.json`, and a new graph only after successful validation. `validate` writes `validation.json`. `query` writes `query-results.json` and one hash-bound `query-NN.json` per query. `export` writes `graph-export.json`, `export-status.json`, and a delivery copy at `output/graph.json`. `finalize` rechecks the original result contract and current graph/query hashes, exports the same artifacts, and writes `finalization.json`.
 
-`init` never overwrites an existing graph. This protects stable identities during incremental work. Malformed JSON and file failures are reported rather than replaced with empty inputs.
+`init`, `init-result`, and each `apply` target never overwrite existing files. Malformed JSON and file failures are reported rather than replaced with empty inputs. An unsuccessful finalization preserves the agent's partial `result.json`.
 
 ## 2. Accepted material structures and conservative indexing
 
@@ -79,7 +93,7 @@ The `paragraph_index_sha256` binds a graph to the exact ordered source-ID/paragr
 
 ## 3. Evidence objects
 
-Every substantive node and edge requires a non-empty `evidence` list. Alias merges and conflicts also require evidence. Each item has this exact schema:
+Every substantive node and edge requires a non-empty `evidence` list. Alias merges and conflicts also require evidence. Each item has exactly these seven fields (no `page`, `pdf_page`, or other location field):
 
 | Field | Requirement |
 |---|---|
@@ -104,7 +118,7 @@ python /skills/weekly-skill/scripts/evidence_graph.py evidence \
   --strength direct
 ```
 
-This writes `/app/work/evidence-a-p1/evidence-item.json`. It exits nonzero if the source/paragraph pair is wrong or the quote is not exact. `author` means the current paper authors' own work or claim. `reviewed_report` means a statement about other work; it must not be promoted to a current-paper result. `direct` means the quote itself supports the structured item, not merely that the terms co-occur. Use `indirect`/`uncertain` plus a gap or conflict when qualification is necessary.
+This writes `/app/work/evidence-a-p1/evidence-item.json`. It exits nonzero if the source/paragraph pair is wrong or the quote is not exact. In an `apply` patch, the two hash fields may be omitted; the command computes them and rejects any supplied mismatch. `author` means the current paper authors' own work or claim. `reviewed_report` means a statement about other work; it must not be promoted to a current-paper result. `direct` means the quote itself supports the structured item, not merely that the terms co-occur. Use `indirect`/`uncertain` plus a gap or conflict when qualification is necessary. Alias merges are stricter: all their evidence must be `direct`.
 
 ## 4. Editable graph schema
 
@@ -158,6 +172,7 @@ Both endpoint-type lists must be nonempty and contain declared node types. The d
 {
   "id": "n:synthetic-a:sample-a",
   "type": "sample",
+  "source_id": "synthetic-a",
   "label": "Sample A",
   "aliases": [],
   "attributes": {"scope": "synthetic paper A only"},
@@ -165,7 +180,7 @@ Both endpoint-type lists must be nonempty and contain declared node types. The d
 }
 ```
 
-In a real graph, each `evidence` entry is the object defined above, not a string. `aliases` is always a list of strings; `attributes` is an optional object. Keep source-specific values and scope in the source-specific node. Aliases do not affect identity.
+In a real graph, each `evidence` entry is the object defined above, not a string. `aliases` is always a list of strings; `attributes` is an optional object. Every v2 node has one explicit `source_id`, and all its evidence must be from that source. Keep source-specific values and scope in the source-specific node. Aliases do not affect identity. Validation can derive scope for legacy v1 fixtures, but `apply` and `finalize` require the explicit v2 field.
 
 ### Edges
 
@@ -174,6 +189,7 @@ In a real graph, each `evidence` entry is the object defined above, not a string
   "id": "e:synthetic-a:analysis",
   "type": "uses",
   "predicate": "uses",
+  "source_id": "synthetic-a",
   "subject": "n:synthetic-a:sample-a",
   "object": "n:synthetic-a:method-m",
   "direction": "subject_to_object",
@@ -182,7 +198,7 @@ In a real graph, each `evidence` entry is the object defined above, not a string
 }
 ```
 
-The real edge's evidence list must be populated. `type` and `predicate` intentionally repeat and must match. Subject/object must be existing node IDs allowed by the declaration. `conditions` is a list of existing node IDs of type `condition`; use `[]` when no explicit qualifier applies. A result under Condition B and a result under Condition C need separate edges/nodes and evidence. Do not combine their numbers into one conclusion.
+The real edge's evidence list must be populated. Every v2 edge has one explicit `source_id`; its evidence, subject, object, and all conditions must stay in that source. `type` and `predicate` intentionally repeat and must match. Subject/object must be existing node IDs allowed by the declaration. `conditions` is a list of existing same-source node IDs of type `condition`; use `[]` when no explicit qualifier applies. A result under Condition B and a result under Condition C need separate edges/nodes and evidence. Cross-paper endpoints or conditions and combined numbers are rejected rather than pooled.
 
 Default predicates are `uses`, `compares`, `outperforms`, `supports`, `contradicts`, `reports`, `measures`, `evaluates`, `produces`, `has_condition`, and `has_metric`. Their definitions are written into the graph by `init`. Direction follows the wording of the evidence; relation names do not license inference.
 
@@ -193,12 +209,13 @@ Default predicates are `uses`, `compares`, `outperforms`, `supports`, `contradic
   "id": "m:synthetic-a:metric-abbreviation",
   "canonical_node_id": "n:synthetic-a:metric-x",
   "alias_node_id": "n:synthetic-a:mx",
+  "source_ids": ["synthetic-a"],
   "rationale": "The same paragraph explicitly introduces MX as the abbreviation for Metric X.",
   "evidence": []
 }
 ```
 
-Populate evidence before validation. The alias node must have `"merged_into": "n:synthetic-a:metric-x"`; the canonical node must not. Chained merges and type mismatches fail. Both nodes, their IDs, attributes, and evidence remain present. Queries return the merge record but do not concatenate attributes or pool values.
+Populate evidence before validation, with `strength=direct` on every item. `source_ids` is the explicit decision scope and must equal the sources of both involved nodes. The alias node must have `"merged_into": "n:synthetic-a:metric-x"`; the canonical node must not. Chained merges and type mismatches fail. Both nodes, their IDs, attributes, and evidence remain present. Queries return the complete merge record and its `decision_evidence` but do not concatenate attributes or pool values.
 
 For a cross-paper candidate, merge evidence must cover every source represented by both nodes. A generic shared method/material word is insufficient. Different physical samples, model instances, datasets, or experimental conditions remain distinct unless the papers explicitly support identity. Multiple formats of one paper are not cross-paper evidence.
 
@@ -210,29 +227,48 @@ For a cross-paper candidate, merge evidence must cover every source represented 
   "kind": "alias_non_merge",
   "node_ids": ["n:synthetic-a:method-m", "n:synthetic-b:method-m"],
   "edge_ids": [],
+  "source_ids": ["synthetic-a", "synthetic-b"],
   "description": "The generic name is shared, but object/model-instance identity is not established.",
   "status": "not_merged",
   "evidence": []
 }
 ```
 
-Populate evidence from the relevant paragraphs. Conflict kinds are `alias_non_merge`, `value_conflict`, `claim_conflict`, `condition_conflict`, and `other`. `status` is a descriptive nonempty string such as `not_merged`, `unresolved`, or `reported_source_conflict`. An accepted merge between nodes in an `alias_non_merge` record fails validation.
+Populate evidence from every involved source. `source_ids` must exactly match the sources of all referenced nodes/edges, and one-sided conflict/non-merge evidence fails. Conflict kinds are `alias_non_merge`, `value_conflict`, `claim_conflict`, `condition_conflict`, and `other`. `status` is a descriptive nonempty string such as `not_merged`, `unresolved`, or `reported_source_conflict`. An accepted merge between nodes in an `alias_non_merge` record fails validation.
 
 ### Gaps and change records
 
 A gap has `id`, `description`, `status`, `source_ids`, and optional `evidence`. Status is `not_reported`, `uncertain`, `missing_material`, or `unreadable_material`. Evidence may be empty for a genuine not-reported gap, but the description must identify the searched source scope; do not claim a scientific negative.
 
-A change record has `id`, `action`, `target_ids`, and `description`. Append additions, corrections, alias decisions, and conflicts. For increments, retain prior nodes/edges and their evidence, types, endpoints, predicates, and directions. Check against a saved prior graph:
+A change record has `id`, `action`, `target_ids`, and `description`; every target must be an existing record. Append additions, corrections, alias decisions, and conflicts. For increments, retain prior nodes/edges and their evidence, types, endpoints, predicates, directions, conditions, and scopes. Check a manual edit against a saved prior graph:
 
 ```bash
 python /skills/weekly-skill/scripts/evidence_graph.py validate \
   --material /input/material.json \
-  --graph /app/work/graph.json \
+  --graph /app/work/graph.next.json \
   --previous-graph /app/work/graph.previous.json \
   --output /app/output
 ```
 
-The increment check rejects removed prior IDs, changed node types, changed edge identity/direction, and removed/altered prior evidence. It does not judge whether a newly edited free-form attribute is scientifically correct; the agent must explain such corrections in `change_log` and preserve conflicting values separately.
+The increment check rejects removed prior IDs, altered labels/aliases/attributes/scopes/declarations, changed edge identity/direction/conditions, changed merge/conflict/gap history, and removed/reordered/altered prior evidence. Evidence may only be appended. Every changed state must append a change record. A newly accepted merge may set a previously absent `merged_into`, with full direct scoped evidence; other semantic corrections require a new source-specific record and conflict/change record. Corpus/material replacement is not an in-place increment.
+
+### Transactional `apply` patches
+
+The normal population and increment path is `apply`, not hand-editing a live graph. A patch is an object with `base_graph_sha256` (the exact SHA-256 of `--previous-graph`) and any of the six record collections. Only additions are accepted; do not repeat `h:init` or any other existing ID. Evidence hashes may be omitted and are computed from exact text. A minimal shape is:
+
+```json
+{
+  "base_graph_sha256": "SHA256_FROM_INIT_STATUS_OR_CURRENT_GRAPH_FILE",
+  "nodes": [{"id": "n:synthetic-a:sample-a", "type": "sample", "source_id": "synthetic-a", "label": "Sample A", "aliases": [], "attributes": {"scope": "synthetic-a only"}, "evidence": [{"source_id": "synthetic-a", "paragraph_id": "a-p1", "quote": "Sample A", "attribution": "author", "strength": "direct"}]}],
+  "edges": [],
+  "alias_merges": [],
+  "conflicts": [],
+  "gaps": [],
+  "change_log": []
+}
+```
+
+The patch above illustrates syntax only; a final case also needs actual edges, both papers, decisions/gaps as applicable, and real queries. `apply` verifies the base and prior graph, adds a deterministic `h:apply-...` change record, validates the prospective graph against the prior snapshot, and only then writes the new target. It refuses identical previous/target paths, existing targets, stale hashes, duplicate IDs, missing v2 scopes, and invalid records. Failures are recorded in `apply-status.json`; no partially applied target is left behind. The same base bytes and patch produce the same graph bytes.
 
 ## 5. Query syntax
 
@@ -250,7 +286,7 @@ The query file is either a nonempty JSON array or `{"queries": [...]}`. Each que
 }
 ```
 
-`direction` is `outgoing`, `incoming`, or `both` (default `both`). `predicates` is optional; omit it or use `[]` for all. The result includes the start node, matching edges, endpoint nodes, and all their evidence. An absent start ID gives `uncertain`; an existing node with no matching edge gives `empty` and a non-absence caveat.
+`direction` is `outgoing`, `incoming`, or `both` (default `both`). `predicates` is optional; omit it or use `[]` for all. The result includes the start node, matching edges, endpoint nodes, all condition nodes referenced by those edges, and their evidence. An absent start ID gives `uncertain`; an existing node with no matching edge gives `empty` and a non-absence caveat.
 
 ### `paths`
 
@@ -280,7 +316,7 @@ The query file is either a nonempty JSON array or `{"queries": [...]}`. Each que
 }
 ```
 
-`node_types` and `source_id` are optional filters. Matches are found in node ID, label, and aliases. The subgraph contains matching nodes and edges whose two endpoints both match. No match is a valid `empty` result with empty subgraph/evidence and an explicit statement that this does not prove the papers report no such relation.
+`node_types` and `source_id` are optional filters. Matches are found in node ID, label, and aliases. The subgraph contains matching nodes and edges whose two endpoints both match. No match is a valid `empty` result with empty subgraph/evidence and an explicit statement that this does not prove the papers report no such relation. An unknown source filter is `uncertain`, never silently treated as an empty paper.
 
 ### `evidence`
 
@@ -297,31 +333,40 @@ The query file is either a nonempty JSON array or `{"queries": [...]}`. Each que
 
 ### Query result contract
 
-Each `query-NN.json` includes `query_number`, `query_id`, the complete original `query`, `graph_id`, `status`, `uncertainties`, `subgraph.nodes`, `subgraph.edges`, flattened exact `evidence`, related `alias_merges`, and related `conflicts`. Status is `ok`, `empty`, or `uncertain`. Empty and uncertain queries exit successfully because they are honest executed results. A result touching a conflict/non-merge or uncertain evidence is marked `uncertain`. `query-results.json` includes `query_count`, `at_least_three_queries`, per-query statuses, and all result filenames.
+Each `query-NN.json` includes `query_number`, `query_id`, the complete original `query`, `graph_id`, `status`, `uncertainties`, `subgraph.nodes`, `subgraph.edges`, flattened exact node/edge `evidence`, related `alias_merges`/`conflicts`, and a separate flattened `decision_evidence` ledger for those decisions. Condition nodes referenced by selected edges are included with their own evidence. Decision records do not broaden a source-filtered evidence response into another paper. Status is `ok`, `empty`, or `uncertain`. Empty and uncertain queries exit successfully because they are honest executed results. A result touching a conflict/non-merge or uncertain evidence is marked `uncertain`.
 
-Run at least three meaningful queries against the populated graph. Include queries for both papers and the actual case question. A negative probe is useful for demonstrating an honest empty result, but it does not replace substantive positive queries. The CLI records whether three ran; the agent is responsible for satisfying that requirement.
+`query-results.json` includes the exact graph/material/query hashes, every result-file hash, `query_count`, `at_least_three_queries`, `evidence_bearing_query_count`, source coverage, per-query statuses, and `case_query_requirements_met`. The last flag is true only with at least three executed queries, at least two containing substantive node/edge evidence, and positive evidence covering both papers. The summary status is `incomplete_case_query_set` otherwise; honest empty output is preserved rather than replaced by guesses.
+
+Run the queries only after the last graph edit. Include both papers and the actual case question. A negative probe is useful for demonstrating an honest empty result, but it does not replace substantive positive queries. `finalize` independently reloads the summary and result files and rejects missing hashes, stale graph/material bindings, too few queries, or incomplete two-paper evidence coverage.
 
 ## 6. Export and result integration
 
-`export` validates first and writes the editable `graph.json` plus readable, deterministically ordered `graph-export.json` with sources, declarations, nodes, edges, merges, conflicts, gaps, changes, and an `evidence_ledger`. It does not remove the working graph or merge attributes. GraphML is intentionally not implemented; no GraphML capability should be claimed.
+`export` validates first and writes editable `graph.json` plus readable, deterministically ordered `graph-export.json` (`evidence-graph-export-2.0`) with sources, declarations, nodes, edges, merges, conflicts, gaps, changes, and an `evidence_ledger`. Export fills derived `source_id`/`source_ids` only in its readable copy when a legacy record omitted them; it never rewrites the working graph or combines attributes. GraphML is intentionally not implemented.
 
-The actual case `result.json` is separate. Read its real `output_contract` and preserve every original field and `case_id`. Save a partial result early, then link the graph, export, validation, index, and every per-query result. Include honest source status, gaps, conflicts, uncertainty, and change records. Do not use the synthetic examples in this guide as official answers.
+### Original case/result contract
+
+Run `init-result --case /input/case.json --output /app/output` before graph construction. The command accepts a plain output-field mapping (nested mappings included), JSON-Schema-like `type`/`properties`/`fields`/`items` descriptors, or a list of field names (presence only; such a list supplies no types to check). Recognized types are `string`, `object`, `array`, `boolean`, `number`, `integer`, and `null`, with common short aliases. It creates neutral empty containers/strings, `false` booleans, and `null` numeric placeholders; no scientific zero or example answer is invented. The initial `case_id` comes only from the actual case root, and status is `partial`. Missing/unsupported contracts produce an honest partial plus `contract-report.json` errors and exit 2.
+
+The agent must replace placeholders with actual results while preserving every field, nested path, type, and exact `case_id`. Standard top-level `sources`, `uncertainties`, `errors`, `artifacts`, and `change_records` are maintained alongside the original fields. Contract-specific scientific content is never inferred from field names.
+
+After real queries, `finalize` reloads everything and requires: valid nonempty source-scoped nodes and edges; explicit v2 scopes on nodes/edges/merges/conflicts; substantive and positive-query evidence from both papers; at least three graph-bound query files with hashes; and every original contract field/type. It exports final artifacts, refreshes standard source/artifact/change metadata, appends actual index warnings/gaps to uncertainties, and records the result hash in `finalization.json`. A `partial` status remains partial with visible limits. Any error returns 2 and leaves the prior partial result unchanged. Do not use this guide's synthetic examples as official answers.
 
 ## 7. Exit codes and limitations
 
 | Code | Meaning |
 |---|---|
-| `0` | Requested operation completed. For `query`, this includes valid `empty` and `uncertain` results. For `init`, the graph is intentionally still empty. |
-| `2` | CLI usage error or expected material/graph/query validation failure. `validate` still writes `validation.json`; failed `query`/`export` validation writes it before stopping. |
+| `0` | Requested operation completed. For `query`, this includes valid `empty`/`uncertain` results and an explicitly incomplete case query set; inspect `case_query_requirements_met`. For `init`, the graph is intentionally empty. For `finalize`, all checks passed, including an explicitly finalized `partial` result. |
+| `2` | CLI usage or expected material/graph/query/contract/update validation failure. `validate`, failed `query`/`export`, and `finalize` write available validation reports; `apply` writes `apply-status.json` without a target graph. `init-result` may still write an honest partial with initialization errors. |
 | `3` | Filesystem, UTF-8, malformed-JSON, or JSON read/write failure. |
 | `1` | Unexpected uncaught internal error; inspect the traceback and preserve partial outputs. |
 
 Limitations are deliberate:
 
 - Only actual JSON paragraph objects are indexed; there is no PDF parser, OCR, XML fact extractor, formula renderer, supplement reader, image/pixel analysis, or raw-data inference.
-- Exact evidence validation cannot judge whether the agent chose a semantically sufficient quote. Full reading and scientific judgment remain necessary.
-- No co-occurrence fact extraction, fuzzy entity resolution, normalized-alias auto-merge, numeric pooling, or conflict auto-resolution occurs.
-- Source coverage warnings do not replace the requirement to represent both papers. An initialized empty graph can be structurally valid but is not a completed case.
+- Exact evidence validation cannot judge whether the agent chose a semantically sufficient quote, nor can schema checks prove that free-form attributes or contract-specific prose are scientifically correct. Full reading and scientific judgment remain necessary.
+- No co-occurrence fact extraction, fuzzy entity resolution, normalized-alias auto-merge, numeric pooling, or conflict auto-resolution occurs. Direct evidence coverage is necessary for a merge but does not replace the agent's identity judgment.
+- `apply` handles append-only records within the fixed, hash-identical two-paper corpus. It does not migrate a graph to a changed material file or silently add a third paper.
+- Validation alone can leave an initialized or one-paper graph structurally valid; `finalize` rejects empty graphs, missing explicit v2 scopes, and missing two-paper substantive/query coverage.
 - No PDF page numbers are available or generated. Inline formulas/subscripts remain linearized; check `secondary-publisher.xml` when supplied.
 - The CLI enforces hashes and graph invariants, not paper licenses by legal judgment. Manifest metadata and hash-check status remain visible for review.
 
@@ -329,7 +374,7 @@ Limitations are deliberate:
 
 This example uses invented papers and claims only to demonstrate mechanics. Create `primary-material.json` with source ID `synthetic-a`, paragraph `a-p1` = `Sample A was analyzed with Method M.` and `a-p2` = `Method M produced 10 units for Sample A.` Create the independent `secondary-material.json` with source ID `synthetic-b`, paragraph `b-p1` = `Sample B was analyzed with Method M.` and `b-p2` = `Method M produced 20 units for Sample B under Condition C.` Give each file distinct synthetic DOI/title/authors. Index both from `material.json`, and list each file's actual SHA-256, DOI, authors, and license in `corpus-manifest.json`.
 
-Run `init`, then create two source-specific sample nodes, two source-specific Method M nodes, two result nodes, and Condition C. Use exact evidence from the corresponding paragraph for every node. Add `produces` edges A-method→A-result and B-method→B-result, with B's condition linked separately. Do **not** merge the two Method M nodes merely because their labels match; record `alias_non_merge` if instance identity is unresolved. Keep `10 units` and `20 units` on their own result nodes.
+Run `init-result` with a synthetic case contract and `init` for the materials, then create an `apply` patch with two source-specific sample nodes, two source-specific Method M nodes, two result nodes, and Condition C. Set each node/edge `source_id`; use exact evidence from the corresponding paragraph and omit hashes so `apply` computes them. Add `produces` edges A-method→A-result and B-method→B-result, with B's condition linked separately. Do **not** merge the two Method M nodes merely because their labels match; record a scoped `alias_non_merge` with evidence from both sources if instance identity is unresolved. Keep `10 units` and `20 units` on their own result nodes.
 
 Example query file:
 
