@@ -15,7 +15,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 TOOL_NAME = "semantic-polish-guard"
-VERSION = "1.0.0"
+VERSION = "2.0.0"
 CATEGORIES = (
     "numeric",
     "unit",
@@ -493,6 +493,156 @@ def validate_ledger(data, original, revised, original_starts, revised_starts):
     return {"changes": validated_changes, "unresolved_reviews": validated_reviews}
 
 
+def gap_difference(
+    original,
+    revised,
+    original_starts,
+    revised_starts,
+    original_base,
+    revised_base,
+    original_gap,
+    revised_gap,
+    ledger_id,
+):
+    """Locate the complete non-common middle of one supposedly unchanged gap."""
+    prefix = 0
+    common = min(len(original_gap), len(revised_gap))
+    while prefix < common and original_gap[prefix] == revised_gap[prefix]:
+        prefix += 1
+    suffix = 0
+    remaining = common - prefix
+    while (
+        suffix < remaining
+        and original_gap[len(original_gap) - suffix - 1]
+        == revised_gap[len(revised_gap) - suffix - 1]
+    ):
+        suffix += 1
+    original_start = original_base + prefix
+    revised_start = revised_base + prefix
+    original_end = original_base + len(original_gap) - suffix
+    revised_end = revised_base + len(revised_gap) - suffix
+    return finding(
+        "ledger_uncovered_difference",
+        "ledger",
+        "Text outside the declared change spans differs. Add a non-overlapping "
+        "sentence/paragraph change record for every edit; unchanged gaps must match "
+        "exactly. This finding concerns audit coverage, not semantic equivalence.",
+        [
+            located_occurrence(
+                original,
+                original_starts,
+                original_start,
+                original_end,
+                "uncovered_original",
+            )
+        ],
+        [
+            located_occurrence(
+                revised,
+                revised_starts,
+                revised_start,
+                revised_end,
+                "uncovered_revised",
+            )
+        ],
+        adjacent_ledger_id=ledger_id,
+        uncovered_original_characters=original_end - original_start,
+        uncovered_revised_characters=revised_end - revised_start,
+    )
+
+
+def review_ledger_coverage(
+    original, revised, original_starts, revised_starts, changes
+):
+    """Check that every character difference lies inside declared disjoint pairs.
+
+    This is a reconstruction check over exact spans, not a semantic comparison.
+    Reordering must be represented by one enclosing change so each pair has the
+    same document order in the original and revised texts.
+    """
+    ordered = sorted(
+        changes,
+        key=lambda item: (
+            item["original_location"]["start"],
+            item["original_location"]["end"],
+        ),
+    )
+    findings = []
+    previous_original_end = 0
+    previous_revised_end = 0
+    uncovered_original_characters = 0
+    uncovered_revised_characters = 0
+    for item in ordered:
+        old = item["original_location"]
+        new = item["revised_location"]
+        if old["start"] < previous_original_end or new["start"] < previous_revised_end:
+            findings.append(
+                finding(
+                    "ledger_span_overlap_or_reorder",
+                    "ledger",
+                    "Change spans must be disjoint and have the same document order "
+                    "in both texts. Use one enclosing sentence/paragraph record for "
+                    "overlapping edits or reordering.",
+                    [old],
+                    [new],
+                    ledger_id=item["id"],
+                )
+            )
+            continue
+        original_gap = original[previous_original_end : old["start"]]
+        revised_gap = revised[previous_revised_end : new["start"]]
+        if original_gap != revised_gap:
+            gap_finding = gap_difference(
+                original,
+                revised,
+                original_starts,
+                revised_starts,
+                previous_original_end,
+                previous_revised_end,
+                original_gap,
+                revised_gap,
+                item["id"],
+            )
+            findings.append(gap_finding)
+            uncovered_original_characters += gap_finding[
+                "uncovered_original_characters"
+            ]
+            uncovered_revised_characters += gap_finding["uncovered_revised_characters"]
+        previous_original_end = old["end"]
+        previous_revised_end = new["end"]
+
+    original_gap = original[previous_original_end:]
+    revised_gap = revised[previous_revised_end:]
+    if original_gap != revised_gap:
+        gap_finding = gap_difference(
+            original,
+            revised,
+            original_starts,
+            revised_starts,
+            previous_original_end,
+            previous_revised_end,
+            original_gap,
+            revised_gap,
+            ordered[-1]["id"] if ordered else None,
+        )
+        findings.append(gap_finding)
+        uncovered_original_characters += gap_finding[
+            "uncovered_original_characters"
+        ]
+        uncovered_revised_characters += gap_finding["uncovered_revised_characters"]
+
+    return findings, {
+        "coverage_complete": not findings,
+        "uncovered_original_characters": uncovered_original_characters,
+        "uncovered_revised_characters": uncovered_revised_characters,
+        "note": (
+            "Complete coverage means all character differences are enclosed by "
+            "validated disjoint before/after pairs. It does not prove semantic "
+            "equivalence, rationale quality, grammatical correctness, or minimality."
+        ),
+    }
+
+
 def surface_pattern(surface, case_sensitive):
     prefix = r"(?<![A-Za-z0-9_])" if re.match(r"[A-Za-z0-9_]", surface[0]) else ""
     suffix = r"(?![A-Za-z0-9_])" if re.match(r"[A-Za-z0-9_]", surface[-1]) else ""
@@ -511,8 +661,13 @@ def surface_occurrences(text, starts, surface, case_sensitive, category="glossar
 
 
 def validate_glossary(data):
-    if not isinstance(data, dict) or not isinstance(data.get("terms"), list):
-        raise InputError("glossary root must be an object with a terms array")
+    if not isinstance(data, dict):
+        raise InputError("glossary root must be an object")
+    if "terms" not in data:
+        data = dict(data)
+        data["terms"] = []
+    if not isinstance(data.get("terms"), list):
+        raise InputError("glossary.terms must be an array when present")
     terms = []
     for index, item in enumerate(data["terms"]):
         context = f"glossary.terms[{index}]"
@@ -544,6 +699,211 @@ def validate_glossary(data):
             }
         )
     return terms
+
+
+def validate_abbreviations(data):
+    configured = data.get("abbreviations", [])
+    if not isinstance(configured, list):
+        raise InputError("glossary.abbreviations must be an array when present")
+    abbreviations = []
+    seen = set()
+    for index, item in enumerate(configured):
+        context = f"glossary.abbreviations[{index}]"
+        if not isinstance(item, dict):
+            raise InputError(f"{context} must be an object")
+        abbreviation = require_nonempty_string(item, "abbreviation", context)
+        expansion = require_nonempty_string(item, "expansion", context)
+        first_use = item.get("first_use", "expanded_first")
+        if first_use not in {"expanded_first", "abbreviation_first"}:
+            raise InputError(
+                f"{context}.first_use must be 'expanded_first' or 'abbreviation_first'"
+            )
+        case_sensitive = item.get("case_sensitive", True)
+        if not isinstance(case_sensitive, bool):
+            raise InputError(f"{context}.case_sensitive must be boolean")
+        signature = (
+            abbreviation if case_sensitive else abbreviation.casefold(),
+            expansion.casefold(),
+            first_use,
+            case_sensitive,
+        )
+        if signature in seen:
+            raise InputError(f"duplicate abbreviation configuration: {abbreviation!r}")
+        seen.add(signature)
+        abbreviations.append(
+            {
+                "abbreviation": abbreviation,
+                "expansion": expansion,
+                "first_use": first_use,
+                "case_sensitive": case_sensitive,
+                "index": index,
+            }
+        )
+    return abbreviations
+
+
+def flexible_literal(text):
+    return r"\s+".join(re.escape(part) for part in text.split())
+
+
+def abbreviation_definition_pattern(item):
+    abbreviation = flexible_literal(item["abbreviation"])
+    expansion = flexible_literal(item["expansion"])
+    first = item["abbreviation"][0]
+    prefix = r"(?<![A-Za-z0-9_])" if re.match(r"[A-Za-z0-9_]", first) else ""
+    if item["first_use"] == "expanded_first":
+        body = rf"{expansion}\s*\(\s*{abbreviation}\s*\)"
+    else:
+        body = rf"{abbreviation}\s*\(\s*{expansion}\s*\)"
+    return re.compile(
+        prefix + body,
+        0 if item["case_sensitive"] else re.IGNORECASE,
+    )
+
+
+def review_abbreviations(data, original, revised, original_starts, revised_starts):
+    """Audit only explicitly supplied abbreviation/expansion pairs.
+
+    These are surface and placement checks. They do not infer an expansion or
+    establish that an expansion is conceptually correct.
+    """
+    configured = validate_abbreviations(data)
+    groups = defaultdict(list)
+    for item in configured:
+        key = (
+            item["abbreviation"]
+            if item["case_sensitive"]
+            else item["abbreviation"].casefold()
+        )
+        groups[key].append(item)
+
+    findings = []
+    audits = []
+    for group in groups.values():
+        item = group[0]
+        abbreviation = item["abbreviation"]
+        conflicting = len(group) > 1 and any(
+            (other["expansion"].casefold(), other["first_use"])
+            != (item["expansion"].casefold(), item["first_use"])
+            for other in group[1:]
+        )
+        if conflicting:
+            findings.append(
+                finding(
+                    "abbreviation_internal_conflict",
+                    "abbreviation",
+                    "The same abbreviation has conflicting configured expansions "
+                    "or first-use conventions; resolve the source/style conflict.",
+                    abbreviations=[other["abbreviation"] for other in group],
+                    expansions=[other["expansion"] for other in group],
+                )
+            )
+            audits.append(
+                {
+                    "abbreviation": abbreviation,
+                    "configured_count": len(group),
+                    "status": "configuration_conflict",
+                }
+            )
+            continue
+
+        original_occurrences = surface_occurrences(
+            original,
+            original_starts,
+            abbreviation,
+            item["case_sensitive"],
+            category="abbreviation",
+        )
+        revised_occurrences = surface_occurrences(
+            revised,
+            revised_starts,
+            abbreviation,
+            item["case_sensitive"],
+            category="abbreviation",
+        )
+        if original_occurrences and not revised_occurrences:
+            findings.append(
+                finding(
+                    "abbreviation_missing",
+                    "abbreviation",
+                    f"Original abbreviation {abbreviation!r} has no revised "
+                    "occurrence; review whether terminology was removed.",
+                    original_occurrences,
+                    [],
+                    abbreviation=abbreviation,
+                )
+            )
+
+        definition_pattern = abbreviation_definition_pattern(item)
+        definitions = list(definition_pattern.finditer(revised))
+        definition_locations = [
+            located_occurrence(
+                revised, starts=revised_starts, start=match.start(), end=match.end(),
+                category="abbreviation_definition"
+            )
+            for match in definitions
+        ]
+        if len(definitions) > 1:
+            findings.append(
+                finding(
+                    "abbreviation_multiple_definitions",
+                    "abbreviation",
+                    f"Abbreviation {abbreviation!r} has more than one configured "
+                    "first-use definition; normally define it once and review any "
+                    "intentional redefinition.",
+                    [],
+                    definition_locations,
+                    abbreviation=abbreviation,
+                )
+            )
+        first_use_valid = None
+        if revised_occurrences:
+            first = revised_occurrences[0]
+            first_use_valid = any(
+                match.start() <= first["start"] and match.end() >= first["end"]
+                for match in definitions
+            )
+            if not first_use_valid:
+                convention = (
+                    "expanded term (ABBR)"
+                    if item["first_use"] == "expanded_first"
+                    else "ABBR (expanded term)"
+                )
+                findings.append(
+                    finding(
+                        "abbreviation_first_use_not_expanded",
+                        "abbreviation",
+                        f"First revised occurrence of {abbreviation!r} is not in "
+                        f"the configured {convention} form. Check the actual first "
+                        "occurrence; do not invent an expansion.",
+                        [],
+                        [first],
+                        abbreviation=abbreviation,
+                        expansion=item["expansion"],
+                        first_use=item["first_use"],
+                    )
+                )
+        audits.append(
+            {
+                "abbreviation": abbreviation,
+                "expansion": item["expansion"],
+                "first_use": item["first_use"],
+                "original_count": len(original_occurrences),
+                "revised_count": len(revised_occurrences),
+                "definition_count": len(definitions),
+                "first_use_surface_check": (
+                    "pass" if first_use_valid else "review" if revised_occurrences else "not_applicable"
+                ),
+            }
+        )
+    return findings, {
+        "configured_count": len(configured),
+        "note": (
+            "Only declared abbreviation/expansion pairs are checked. Surface first-use "
+            "placement does not prove that the expansion is correct or complete."
+        ),
+        "items": audits,
+    }
 
 
 def glossary_conflicts(terms):
@@ -606,10 +966,13 @@ def review_glossary(data, original, revised, original_starts, revised_starts):
     terms = validate_glossary(data)
     findings = glossary_conflicts(terms)
     avoid_count = 0
+    concept_audits = []
     for term in terms:
-        allowed = [term["preferred"]] + term["accepted"]
+        allowed = list(dict.fromkeys([term["preferred"]] + term["accepted"]))
         original_triggers = []
         revised_allowed = []
+        allowed_surface_counts = {}
+        present_allowed_keys = set()
         for surface in allowed + term["avoid"]:
             original_triggers.extend(
                 surface_occurrences(
@@ -620,14 +983,18 @@ def review_glossary(data, original, revised, original_starts, revised_starts):
                 )
             )
         for surface in allowed:
-            revised_allowed.extend(
-                surface_occurrences(
-                    revised,
-                    revised_starts,
-                    surface,
-                    term["case_sensitive"],
-                )
+            occurrences = surface_occurrences(
+                revised,
+                revised_starts,
+                surface,
+                term["case_sensitive"],
             )
+            revised_allowed.extend(occurrences)
+            allowed_surface_counts[surface] = len(occurrences)
+            if occurrences:
+                present_allowed_keys.add(
+                    surface if term["case_sensitive"] else surface.casefold()
+                )
         revised_avoid = []
         for surface in term["avoid"]:
             revised_avoid.extend(
@@ -639,6 +1006,14 @@ def review_glossary(data, original, revised, original_starts, revised_starts):
                 )
             )
         avoid_count += len(revised_avoid)
+        concept_audits.append(
+            {
+                "concept": term["concept"],
+                "preferred": term["preferred"],
+                "revised_allowed_surface_counts": allowed_surface_counts,
+                "revised_avoid_count": len(revised_avoid),
+            }
+        )
         if revised_avoid:
             findings.append(
                 finding(
@@ -649,6 +1024,25 @@ def review_glossary(data, original, revised, original_starts, revised_starts):
                     [],
                     sorted_unique(revised_avoid),
                     concept=term["concept"],
+                )
+            )
+        if len(present_allowed_keys) > 1:
+            findings.append(
+                finding(
+                    "glossary_mixed_variants",
+                    "glossary",
+                    f"Revised text mixes allowed surface variants for "
+                    f"{term['concept']!r}. Review the whole requested scope and use "
+                    "one context-appropriate form unless the case explicitly allows "
+                    "the variation.",
+                    [],
+                    sorted_unique(revised_allowed),
+                    concept=term["concept"],
+                    surfaces=[
+                        surface
+                        for surface, count in allowed_surface_counts.items()
+                        if count
+                    ],
                 )
             )
         if original_triggers and not revised_allowed:
@@ -664,14 +1058,468 @@ def review_glossary(data, original, revised, original_starts, revised_starts):
                     concept=term["concept"],
                 )
             )
-    return findings, {"term_count": len(terms), "revised_avoid_count": avoid_count}
+    return findings, {
+        "term_count": len(terms),
+        "revised_avoid_count": avoid_count,
+        "concepts": concept_audits,
+    }
+
+
+def contract_fields(contract):
+    """Return (field name, explicit type descriptor) pairs from common contracts."""
+    if isinstance(contract, list):
+        raw_fields = contract
+    elif isinstance(contract, dict):
+        if "fields" in contract:
+            return contract_fields(contract["fields"])
+        if "properties" in contract or (
+            contract.get("type") == "object" and "required" in contract
+        ):
+            properties = contract.get("properties", {})
+            if not isinstance(properties, dict):
+                raise InputError("case.output_contract.properties must be an object")
+            raw_fields = [
+                {"name": name, "descriptor": descriptor}
+                for name, descriptor in properties.items()
+            ]
+            required = contract.get("required", [])
+            if not isinstance(required, list) or not all(
+                isinstance(name, str) and name for name in required
+            ):
+                raise InputError(
+                    "case.output_contract.required must be an array of field names"
+                )
+            known = {item["name"] for item in raw_fields}
+            raw_fields.extend(
+                {"name": name, "descriptor": None}
+                for name in required
+                if name not in known
+            )
+        else:
+            metadata = {
+                "$schema",
+                "$id",
+                "$defs",
+                "definitions",
+                "type",
+                "required",
+                "additionalProperties",
+                "title",
+                "description",
+            }
+            raw_fields = [
+                {"name": name, "descriptor": descriptor}
+                for name, descriptor in contract.items()
+                if name not in metadata
+            ]
+    else:
+        raise InputError("case.output_contract must be an object or an array")
+
+    fields = []
+    seen = set()
+    for index, item in enumerate(raw_fields):
+        if isinstance(item, str):
+            name, descriptor = item, None
+        elif isinstance(item, dict) and ("name" in item or "field" in item):
+            name = item.get("name", item.get("field"))
+            descriptor = item.get("descriptor", item)
+        elif isinstance(item, dict) and len(item) == 1:
+            name, descriptor = next(iter(item.items()))
+        else:
+            raise InputError(
+                "output contract field entries must be names, one-field objects, "
+                "or objects with name/field"
+            )
+        if not isinstance(name, str) or not name:
+            raise InputError(f"output contract field {index} has no valid name")
+        if name in seen:
+            raise InputError(f"duplicate output contract field: {name!r}")
+        seen.add(name)
+        fields.append((name, descriptor))
+    return fields
+
+
+JSON_TYPE_NAMES = {
+    "string",
+    "object",
+    "array",
+    "boolean",
+    "number",
+    "integer",
+    "null",
+}
+
+
+def expected_json_types(descriptor):
+    if isinstance(descriptor, str):
+        value = descriptor
+    elif isinstance(descriptor, dict):
+        value = descriptor.get("type", descriptor.get("expected_type"))
+    else:
+        value = None
+    if isinstance(value, str) and value in JSON_TYPE_NAMES:
+        return {value}
+    if isinstance(value, list):
+        if value and all(
+            isinstance(item, str) and item in JSON_TYPE_NAMES for item in value
+        ):
+            return set(value)
+        raise InputError(
+            "explicit output contract type arrays must contain only supported JSON types"
+        )
+    return set()
+
+
+def matches_json_type(value, expected):
+    if "null" in expected and value is None:
+        return True
+    if "boolean" in expected and isinstance(value, bool):
+        return True
+    if "integer" in expected and isinstance(value, int) and not isinstance(value, bool):
+        return True
+    if "number" in expected and isinstance(value, (int, float)) and not isinstance(value, bool):
+        return True
+    if "string" in expected and isinstance(value, str):
+        return True
+    if "object" in expected and isinstance(value, dict):
+        return True
+    if "array" in expected and isinstance(value, list):
+        return True
+    return False
+
+
+def explicit_status_values(descriptor):
+    """Return exact case-sensitive status values imposed by the actual contract."""
+    if not isinstance(descriptor, dict):
+        return None
+    if isinstance(descriptor.get("enum"), list):
+        values = descriptor["enum"]
+    elif "const" in descriptor:
+        values = [descriptor["const"]]
+    else:
+        return None
+    if not values or not all(isinstance(item, str) and item for item in values):
+        raise InputError("result status enum/const must contain nonempty strings")
+    return values
+
+
+DEFAULT_RESULT_STATUSES = {"complete", "completed", "success", "partial", "failed"}
+SUCCESS_RESULT_STATUSES = {"complete", "completed", "success"}
+LIMITED_RESULT_STATUSES = {"partial", "failed", "failure", "error"}
+
+
+def substantive(value):
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, (list, dict)):
+        return bool(value)
+    return False
+
+
+def review_delivery(case_data, result_data, paths, ledger):
+    """Structurally audit the actual case contract and synchronized editables."""
+    if not isinstance(case_data, dict):
+        raise InputError("case root must be a JSON object")
+    case_id = case_data.get("case_id")
+    if not isinstance(case_id, str) or not case_id:
+        raise InputError("case.case_id must be a non-empty string")
+    if "output_contract" not in case_data:
+        raise InputError("case.output_contract is required for delivery review")
+    fields = contract_fields(case_data["output_contract"])
+    status_descriptor = next(
+        (descriptor for name, descriptor in fields if name == "status"), None
+    )
+    contract_statuses = explicit_status_values(status_descriptor)
+    allowed_statuses = (
+        contract_statuses
+        if contract_statuses is not None
+        else sorted(DEFAULT_RESULT_STATUSES)
+    )
+    if not isinstance(result_data, dict):
+        raise InputError("result root must be a JSON object")
+
+    findings = []
+    result_case_id = result_data.get("case_id")
+    case_id_match = result_case_id == case_id
+    if not case_id_match:
+        findings.append(
+            finding(
+                "result_case_id_mismatch",
+                "delivery",
+                "result.case_id must exactly match the actual case.case_id.",
+                case_id=case_id,
+                result_case_id=result_case_id,
+            )
+        )
+
+    missing = [name for name, _ in fields if name not in result_data]
+    if missing:
+        findings.append(
+            finding(
+                "result_contract_field_missing",
+                "delivery",
+                "result.json omits original output_contract field(s); restore the "
+                "original names instead of substituting a Skill-specific schema.",
+                fields=missing,
+            )
+        )
+    type_mismatches = []
+    for name, descriptor in fields:
+        expected = expected_json_types(descriptor)
+        if name in result_data and expected and not matches_json_type(
+            result_data[name], expected
+        ):
+            type_mismatches.append(
+                {
+                    "field": name,
+                    "expected": sorted(expected),
+                    "actual": type(result_data[name]).__name__,
+                }
+            )
+    if type_mismatches:
+        findings.append(
+            finding(
+                "result_contract_type_mismatch",
+                "delivery",
+                "A result field does not match its explicit output_contract JSON type.",
+                fields=type_mismatches,
+            )
+        )
+
+    status = result_data.get("status")
+    if not isinstance(status, str) or not status.strip():
+        findings.append(
+            finding(
+                "result_status_missing",
+                "delivery",
+                "result.status must be a nonempty string allowed by the actual contract.",
+                allowed_statuses=allowed_statuses,
+            )
+        )
+        normalized_status = None
+    else:
+        normalized_status = status.casefold()
+        status_allowed = (
+            status in contract_statuses
+            if contract_statuses is not None
+            else normalized_status in DEFAULT_RESULT_STATUSES
+        )
+        if not status_allowed:
+            findings.append(
+                finding(
+                    "result_status_unrecognized",
+                    "delivery",
+                    "Use an honest result.status permitted by the explicit contract "
+                    "enum/const, or the default complete/completed/success/partial/"
+                    "failed vocabulary when the contract does not constrain values.",
+                    status=status,
+                    allowed_statuses=allowed_statuses,
+                )
+            )
+
+    uncertainty_present = any(
+        key in result_data for key in ("uncertainty", "uncertainties")
+    )
+    if not uncertainty_present:
+        findings.append(
+            finding(
+                "result_uncertainty_missing",
+                "delivery",
+                "Include uncertainty or uncertainties, using an empty value only "
+                "when there is genuinely nothing left to flag.",
+            )
+        )
+    limit_fields = (
+        "uncertainty",
+        "uncertainties",
+        "material_gaps",
+        "unprocessed_sections",
+        "limitations",
+        "errors",
+    )
+    substantive_limits = [
+        key for key in limit_fields if key in result_data and substantive(result_data[key])
+    ]
+    if normalized_status in LIMITED_RESULT_STATUSES and not substantive_limits:
+        findings.append(
+            finding(
+                "partial_status_without_limits",
+                "delivery",
+                "A partial/failed result must substantively identify uncertainty, "
+                "material gaps, unprocessed sections, limitations, or errors.",
+                status=status,
+            )
+        )
+    if normalized_status in SUCCESS_RESULT_STATUSES:
+        if substantive(result_data.get("unprocessed_sections")):
+            findings.append(
+                finding(
+                    "result_complete_with_unprocessed_sections",
+                    "delivery",
+                    "A complete result cannot retain non-empty unprocessed_sections.",
+                    unprocessed_sections=result_data["unprocessed_sections"],
+                )
+            )
+        if ledger["unresolved_reviews"]:
+            findings.append(
+                finding(
+                    "result_complete_with_open_reviews",
+                    "delivery",
+                    "A complete result cannot retain open ledger reviews; use partial "
+                    "and explain the remaining limits.",
+                    ledger_ids=[
+                        review["id"] for review in ledger["unresolved_reviews"]
+                    ],
+                )
+            )
+
+    editable = result_data.get("editable_outputs")
+    editable_findings = []
+    roles = defaultdict(list)
+    existing_outputs = []
+    if not isinstance(editable, list) or not editable:
+        editable_findings.append(
+            finding(
+                "editable_outputs_missing",
+                "delivery",
+                "result.editable_outputs must list the polished text and change "
+                "ledger as editable files relative to the result directory.",
+            )
+        )
+        editable = []
+    output_root = paths["result"].parent.resolve()
+    for index, item in enumerate(editable):
+        role = None
+        if isinstance(item, str):
+            raw_path = item
+        elif isinstance(item, dict):
+            raw_path = item.get("path")
+            role = item.get("role")
+            if role is not None and role not in {
+                "polished_text",
+                "change_ledger",
+                "other",
+            }:
+                editable_findings.append(
+                    finding(
+                        "editable_output_invalid",
+                        "delivery",
+                        "editable_outputs.role must be polished_text, change_ledger, "
+                        "or other when present.",
+                        index=index,
+                        role=role,
+                    )
+                )
+                continue
+        else:
+            raw_path = None
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            editable_findings.append(
+                finding(
+                    "editable_output_invalid",
+                    "delivery",
+                    "Each editable output needs a non-empty path string.",
+                    index=index,
+                )
+            )
+            continue
+        try:
+            candidate = Path(raw_path).expanduser()
+            if not candidate.is_absolute():
+                candidate = output_root / candidate
+            candidate = candidate.resolve()
+            candidate.relative_to(output_root)
+        except (OSError, ValueError) as exc:
+            editable_findings.append(
+                finding(
+                    "editable_output_outside_result_directory",
+                    "delivery",
+                    "Editable outputs must resolve inside the result.json directory.",
+                    index=index,
+                    path=raw_path,
+                    diagnostic=str(exc),
+                )
+            )
+            continue
+        record = {"path": str(candidate), "role": role, "index": index}
+        if not candidate.is_file():
+            editable_findings.append(
+                finding(
+                    "editable_output_not_file",
+                    "delivery",
+                    "A declared editable output is missing or not a regular file.",
+                    **record,
+                )
+            )
+            continue
+        existing_outputs.append(record)
+        if role in {"polished_text", "change_ledger"}:
+            roles[role].append(record)
+            source_path = paths[
+                "revised" if role == "polished_text" else "ledger"
+            ]
+            try:
+                synchronized = candidate.read_bytes() == source_path.read_bytes()
+            except OSError as exc:
+                editable_findings.append(
+                    finding(
+                        "editable_output_read_failed",
+                        "delivery",
+                        "Could not compare an editable output with its working source.",
+                        diagnostic=str(exc),
+                        **record,
+                    )
+                )
+                continue
+            if not synchronized:
+                editable_findings.append(
+                    finding(
+                        "editable_output_stale",
+                        "delivery",
+                        "The delivered editable file differs from the checked working "
+                        "revised text or ledger; copy the current file before delivery.",
+                        **record,
+                    )
+                )
+
+    for role in ("polished_text", "change_ledger"):
+        if len(roles[role]) != 1:
+            editable_findings.append(
+                finding(
+                    "editable_output_role_missing" if not roles[role] else "editable_output_role_duplicate",
+                    "delivery",
+                    f"Exactly one existing editable output must have role {role!r}.",
+                    role=role,
+                    count=len(roles[role]),
+                )
+            )
+    findings.extend(editable_findings)
+    return findings, {
+        "case_id": case_id,
+        "case_id_match": case_id_match,
+        "required_fields": [name for name, _ in fields],
+        "missing_fields": missing,
+        "status": status,
+        "allowed_statuses": allowed_statuses,
+        "status_values_source": "output_contract" if contract_statuses is not None else "default",
+        "uncertainty_present": uncertainty_present,
+        "substantive_limit_fields": substantive_limits,
+        "editable_output_count": len(existing_outputs),
+        "editable_roles": {role: len(items) for role, items in roles.items()},
+        "note": (
+            "Delivery validation is structural: original fields/case_id, explicit JSON "
+            "types, honest status markers, and synchronized editable files. It does "
+            "not prove task quality, factual accuracy, semantic equivalence, target "
+            "register, or that every required source claim is correct."
+        ),
+    }
 
 
 def base_report(paths):
     return {
         "tool": TOOL_NAME,
         "version": VERSION,
-        "schema_version": 1,
+        "schema_version": 2,
         "status": "invalid",
         "inputs": {key: str(value) if value is not None else None for key, value in paths.items()},
         "semantic_equivalence": {"proven": False, "statement": SEMANTIC_CAVEAT},
@@ -679,6 +1527,7 @@ def base_report(paths):
         "findings": [],
         "ledger": None,
         "glossary": None,
+        "delivery": None,
         "summary": {},
         "errors": [],
     }
@@ -711,6 +1560,10 @@ def run_guard(args, paths):
     revised_markers = extract_markers(revised)
     protected = {}
     findings = []
+    coverage_findings, coverage_summary = review_ledger_coverage(
+        original, revised, original_starts, revised_starts, ledger["changes"]
+    )
+    findings.extend(coverage_findings)
     for category in CATEGORIES:
         protected[category] = {
             "original_count": len(original_markers[category]),
@@ -741,6 +1594,20 @@ def run_guard(args, paths):
             glossary_data, original, revised, original_starts, revised_starts
         )
         findings.extend(glossary_findings)
+        abbreviation_findings, abbreviation_summary = review_abbreviations(
+            glossary_data, original, revised, original_starts, revised_starts
+        )
+        findings.extend(abbreviation_findings)
+        glossary_summary["abbreviations"] = abbreviation_summary
+
+    delivery_summary = None
+    if paths["case"] is not None:
+        case_data = read_json(paths["case"], "case")
+        result_data = read_json(paths["result"], "result")
+        delivery_findings, delivery_summary = review_delivery(
+            case_data, result_data, paths, ledger
+        )
+        findings.extend(delivery_findings)
 
     for review in ledger["unresolved_reviews"]:
         findings.append(
@@ -766,16 +1633,20 @@ def run_guard(args, paths):
         "changes": ledger["changes"],
         "unresolved_review_count": len(ledger["unresolved_reviews"]),
         "unresolved_reviews": ledger["unresolved_reviews"],
+        "coverage": coverage_summary,
         "coverage_note": (
-            "Exact unique before/after spans and required metadata are validated. "
-            "The guard does not prove that every prose difference is covered by the ledger."
+            "All character differences must be enclosed by exact, unique, disjoint "
+            "before/after spans in matching document order. Complete diff coverage "
+            "does not prove semantic equivalence, rationale quality, or minimality."
         ),
     }
     report["glossary"] = glossary_summary
+    report["delivery"] = delivery_summary
     report["summary"] = {
         "finding_count": len(findings),
         "change_count": len(ledger["changes"]),
         "unresolved_review_count": len(ledger["unresolved_reviews"]),
+        "ledger_coverage_complete": coverage_summary["coverage_complete"],
         "original_character_count": len(original),
         "revised_character_count": len(revised),
     }
@@ -785,8 +1656,9 @@ def run_guard(args, paths):
 def build_parser():
     parser = GuardArgumentParser(
         description=(
-            "Compare protected academic markers and validate an exact-span change "
-            "ledger. This guard does not rewrite text or prove semantic equivalence."
+            "Check complete exact-span ledger coverage, protected academic markers, "
+            "optional glossary/first-use rules, and optional case delivery structure. "
+            "This guard does not rewrite text or prove semantic equivalence."
         )
     )
     parser.add_argument("--original", required=True, help="original UTF-8 text path")
@@ -794,12 +1666,17 @@ def build_parser():
     parser.add_argument("--ledger", required=True, help="editable UTF-8 JSON ledger path")
     parser.add_argument("--output", required=True, help="JSON report output path")
     parser.add_argument("--glossary", help="optional UTF-8 JSON glossary path")
+    parser.add_argument("--case", help="actual case.json path; requires --result")
+    parser.add_argument("--result", help="actual result.json path; requires --case")
     parser.add_argument("--version", action="version", version=f"{TOOL_NAME} {VERSION}")
     return parser
 
 
 def main(argv=None):
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if (args.case is None) != (args.result is None):
+        parser.error("--case and --result must be supplied together")
     paths = {
         "original": Path(args.original).expanduser().resolve(),
         "revised": Path(args.revised).expanduser().resolve(),
@@ -808,10 +1685,12 @@ def main(argv=None):
         "glossary": (
             Path(args.glossary).expanduser().resolve() if args.glossary else None
         ),
+        "case": Path(args.case).expanduser().resolve() if args.case else None,
+        "result": Path(args.result).expanduser().resolve() if args.result else None,
     }
     collisions = [
         name
-        for name in ("original", "revised", "ledger", "glossary")
+        for name in ("original", "revised", "ledger", "glossary", "case", "result")
         if paths[name] is not None and paths["output"] == paths[name]
     ]
     if collisions:
