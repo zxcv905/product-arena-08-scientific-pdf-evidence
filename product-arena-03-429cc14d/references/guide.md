@@ -46,7 +46,7 @@ Every audit directory contains:
 | `audit.json` | Complete input inventories, source closure, parsed entries/citations, exact locations, findings, coverage, output hashes, and limitations |
 | `report.md` | Human-readable counts, high-priority locations, plan validation, and limits |
 | `merge-review.json` | Editable source-closed duplicate decisions and key-rename plan; all duplicate decisions begin as `pending` |
-| `citation-review.json` | One editable claim-placement/source-support review record per citation occurrence |
+| `citation-review.json` | One editable claim-placement/source-support review record per citation occurrence, bound by `case_id` and `source_closure` to the audited snapshot |
 | `change-ledger.json` | Validation results, applied before/after mappings, evidence, uncertainties, and editable output hashes |
 | `plan-validation.json` | Machine-readable plan result, errors, warnings, and changed key mapping |
 | `editable/manuscript/...` | Editable UTF-8 manuscript copies, preserving relative IDs |
@@ -54,7 +54,7 @@ Every audit directory contains:
 
 ### `audit.json`
 
-Important top-level fields are `schema_version`, `case_id`, `status`, `scope`, `online_verification`, `options`, `input_inventory`, `source_closure`, `coverage`, `entries`, `citations`, `ignored_numeric_bracket_count`, `findings`, `editable_artifacts`, and `limitations`.
+Important top-level fields are `schema_version`, `case_id`, `status`, `citation_review_status`, `scope`, `online_verification`, `options`, `input_inventory`, `source_closure`, `coverage`, `entries`, `citations`, `ignored_numeric_bracket_count`, `findings`, `editable_artifacts`, and `limitations`. A newly generated audit that contains citations has `citation_review_status: unreviewed` and `status: review_required` even when no syntax or consistency finding is present; this distinction prevents a clean parse from being mistaken for completed source review.
 
 `source_closure` has this shape:
 
@@ -112,7 +112,7 @@ An approved merge retains the survivor's raw record unchanged, removes other app
 
 ### `citation-review.json` and `change-ledger.json`
 
-Complete every applicable citation review from the actual source: claim placement, support status, source path, source locator, evidence quote or faithful paraphrase, requested edit, and uncertainty. The initial `unreviewed` values are not findings of support or mismatch. Add case-requested unsupported-claim reviews even when no citation currently exists.
+Complete every applicable citation review from the actual source: claim placement, support status, source path, source locator, evidence quote or faithful paraphrase, requested edit, and uncertainty. The initial `unreviewed` values are not findings of support or mismatch. Add case-requested unsupported-claim reviews even when no citation currently exists. Preserve the top-level `case_id` and `source_closure` while editing; they are copied from the same audit and bind the review to the exact manuscript, library, and source snapshot. After edits that change the closure or citation IDs, generate a fresh review and repeat source review instead of reusing stale records. The CLI does not ingest a completed review or change its generated `citation_review_status`; final `result.json` status must be based on the actual manual review and all case-contract checks, not on relabeling this generated field.
 
 The ledger records plan validation and applied changes; append manually performed edits with before/after text or keys, exact locations, evidence, and validation status. Preserve unresolved decisions and uncertainties. The ledger does not replace the actual case's `result.json` or any original `output_contract` field.
 
