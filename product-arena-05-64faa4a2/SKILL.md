@@ -110,4 +110,6 @@ Fix genuine errors in the source of truth, then rerun both validators. If eviden
 
 Update `result.json` with actual artifact paths or content as required by the original contract, real source paths, concrete uncertainty, and actual changes. Use `success` only when the requested deliverables were produced and the declared contract is satisfied. If the chapter, evidence, or audit remains incomplete, preserve an honest partial status and the useful artifacts.
 
+When the contract's `chapter` field is a single-line path ending in `.md`, `.markdown`, `.txt`, `.rst`, or `.tex`, the auditor resolves it relative to `result.json` (unless absolute) and requires it to identify the same existing file supplied as `--chapter`. Inline chapter content is not interpreted as a path. Correct missing or mismatched artifact references in `result.json`, then rerun the audit; do not merely point `--chapter` at an unrelated file.
+
 A passing audit is not proof of scientific correctness, semantic completeness, prose quality, or benchmark score. Perform a final human-style read for logic, scope, terminology, redundancy, and task compliance. In particular, check that mapped step fields and rationales accurately describe their cited spans; mechanical checks cannot establish that semantic relationship.

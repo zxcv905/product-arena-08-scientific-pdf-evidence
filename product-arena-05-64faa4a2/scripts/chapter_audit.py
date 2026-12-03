@@ -77,6 +77,9 @@ PLACEHOLDER_RE = re.compile(
     re.IGNORECASE,
 )
 JSON_TYPES = {"string", "number", "integer", "boolean", "object", "array", "null"}
+# Only unambiguous, editable text-chapter filenames are inferred to be paths in
+# result.chapter. Inline chapter content retains the v2 behavior.
+CHAPTER_PATH_SUFFIXES = {".md", ".markdown", ".txt", ".rst", ".tex"}
 
 
 class RuntimeFailure(Exception):
@@ -913,6 +916,49 @@ def validate_result(case, result, map_value, gaps, errors, warnings):
     return case_id
 
 
+def validate_result_chapter_path(result, result_path, chapter_path, errors):
+    """Link an unambiguous path-valued result.chapter to the audited chapter.
+
+    The boolean return value records whether the path check applied. Other
+    contract field names and inline chapter content retain their prior handling.
+    """
+    if not isinstance(result, dict):
+        return False
+    value = result.get("chapter")
+    if not isinstance(value, str) or not value or "\n" in value or "\r" in value:
+        return False
+    try:
+        if Path(value).suffix.casefold() not in CHAPTER_PATH_SUFFIXES:
+            return False
+        declared = Path(value).expanduser()
+        if not declared.is_absolute():
+            declared = result_path.parent / declared
+        resolved = declared.resolve(strict=True)
+        if not resolved.is_file():
+            raise OSError("not a regular file")
+    except (OSError, RuntimeError, ValueError):
+        add_error(
+            errors, "result_chapter_artifact_missing",
+            "A path-valued result.chapter must resolve to an existing regular chapter file.",
+            "result.chapter",
+        )
+        return True
+
+    same = os.path.normcase(str(resolved)) == os.path.normcase(str(chapter_path))
+    if not same:
+        try:
+            same = os.path.samefile(str(resolved), str(chapter_path))
+        except OSError:
+            same = False
+    if not same:
+        add_error(
+            errors, "result_chapter_artifact_mismatch",
+            "result.chapter must identify the same file supplied as --chapter.",
+            "result.chapter",
+        )
+    return True
+
+
 def sorted_items(items):
     return sorted(items, key=lambda item: json.dumps(item, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
 
@@ -990,6 +1036,9 @@ def run(args):
     errors.extend(ctx.errors)
     warnings.extend(ctx.warnings)
     case_id = validate_result(case, result, map_value, gaps, errors, warnings)
+    chapter_artifact_path_checked = validate_result_chapter_path(
+        result, result_path, chapter_path, errors,
+    )
 
     errors = sorted_items(errors)
     warnings = sorted_items(warnings)
@@ -1012,6 +1061,7 @@ def run(args):
         "valid": not errors,
         "notice": "Mechanical mapping, evidence, and contract audit only; not scientific correctness or prose quality proof.",
         "chapter_sha256": chapter_sha256,
+        "chapter_artifact_path_checked": chapter_artifact_path_checked,
         "case_id": case_id,
         "counts": counts,
         "checked": dict(counts),

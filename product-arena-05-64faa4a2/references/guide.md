@@ -468,6 +468,17 @@ checked when available. Unknown or malformed contract forms fail rather than
 silently weakening the contract. The result's actual `case_id` must match both
 case and map.
 
+When a string `result.chapter` value is a single line ending in `.md`,
+`.markdown`, `.txt`, `.rst`, or `.tex`, the auditor treats it as an editable
+chapter artifact path. A relative path is resolved from the directory containing
+`result.json`; an absolute path is also accepted. It must resolve to an existing
+regular file that identifies the same file supplied as `--chapter`, including a
+hard-link alias. Failures produce `result_chapter_artifact_missing` or
+`result_chapter_artifact_mismatch`. Inline chapter content and values not matching
+this explicit filename shape are not guessed to be paths; their artifact linkage
+still requires agent or human review. The report's
+`chapter_artifact_path_checked` boolean records whether this check applied.
+
 ### Audit report and limits
 
 `chapter-audit.json` contains the chapter SHA-256, actual case ID, record counts,
