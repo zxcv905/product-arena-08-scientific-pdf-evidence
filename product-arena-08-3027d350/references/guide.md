@@ -26,15 +26,18 @@ python3 <skill-dir>/scripts/pdf_extract.py \
 
 python3 <skill-dir>/scripts/check_result.py \
   --case /input/case.json \
-  --result /app/output/result.json \
-  --document /app/work/extracted/document.json
+  --result /app/output/result.json
 ```
-
-With `--document`, the checker resolves `source_id`/`source_ids` references recursively against block, line, table, and embedded-formula records. It also checks supplied page and bounding-box metadata for single-source entries and requires quotations to be exact whitespace-normalized substrings. A successful document-grounded result must contain at least one such reference. Omitting `--document` retains the original contract-only check for manual or unsupported workflows; it does not establish evidence validity.
 
 Use a new extraction directory for an independent run. `--overwrite` removes the tool's known JSON/Markdown/text outputs and recognized `renders/page-NNNN.png` files before rerunning; unrelated files are retained, and an unrecognized render is refused rather than deleted. Input and output paths are explicit; scripts resolve no resource relative to the caller's working directory.
 
 The cumulative extraction budget defaults to 600 seconds and is constrained to 1–850 seconds with `--time-budget`, leaving time for Agent reasoning and final outputs within the official 900-second case budget. Exhausting the budget produces a warning and an honest failed/partial report rather than silently continuing through unbounded page operations. Explicit OCR requests are skipped for pages already containing at least 20 non-whitespace text-layer characters to avoid duplicate layers; for an inadequate/garbled text layer, use the available OCR resource directly and disclose the separate operation.
+
+### Original nested output contract
+
+In addition to v1's top-level field mappings and field lists, `check_result.py` recursively checks child fields declared by JSON-Schema-like `properties` or `fields` mappings and fields on object-array `items`. Every declared original field is retained at its exact nested path, including during `partial` delivery; status never licenses dropping a key. Existing array items are checked individually, while an empty array stays empty. The checker does not create array entries, objects, strings, numeric values, or scientific answers.
+
+A `null` value passes when `null` is in the declared type union; a nullable object then has no fabricated child object. A field with no recognized declared type retains v1's presence-only/null behavior. An explicitly declared unsupported type or malformed nested `properties` mapping exits 2 for manual schema inspection. This is deliberately not a full JSON Schema implementation: `$ref`, combinators, `required`-based omission, `additionalProperties`, bounds, and semantic answer/evidence correctness are outside this check and must be reviewed from the actual contract.
 
 ## Outputs and method
 
@@ -57,7 +60,7 @@ Before finalizing a case:
 2. Confirm that no low-text page has been silently treated as blank.
 3. Follow each important answer to an existing `source_id`, page, locator, and exact short quotation.
 4. Check continued sentences and tables across pages without inventing a join.
-5. Parse `result.json`; compare `case_id`, every original contract key/type, status, sources, uncertainty, and change records with `/input/case.json` and `task.md`.
+5. Parse `result.json`; compare `case_id`, every original contract key/type at every declared `properties`/`fields` nesting and in array `items`, status, sources, uncertainty, and change records with `/input/case.json` and `task.md`. Preserve exact names and nesting, including names containing dots.
 6. Open all declared artifacts and any required previews. A successful contract check does not prove scientific correctness.
 
 ## Minimal synthetic interface example

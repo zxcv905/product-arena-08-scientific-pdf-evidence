@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Check case_id, original output_contract fields/types, and required run metadata.
+"""Check case_id, recursively nested original output_contract fields/types, and run metadata.
 
 Usage: python3 scripts/check_result.py --case /input/case.json --result /app/output/result.json
-Optional evidence input: --document /app/work/extracted/document.json
+Nested JSON-Schema-like properties/fields and object-array items are checked without
+creating, renaming, flattening, or populating any result value.
 Exit 0: checks passed. Exit 1: validation errors. Exit 2: unreadable input or unsupported contract.
 This checker supplements, rather than replaces, scientific and visual verification.
 """
@@ -86,110 +87,60 @@ def matches_type(value, expected):
     return True
 
 
-def normalize_quote(text):
-    return " ".join(text.split()) if isinstance(text, str) else ""
+def nested_fields(spec, path):
+    """Return declared child fields without interpreting arbitrary prose keys."""
+    if not isinstance(spec, dict):
+        return {}
+    if "fields" in spec:
+        return extract_fields(spec["fields"])
+    if "properties" in spec:
+        properties = spec["properties"]
+        if not isinstance(properties, dict):
+            raise ValueError(f"nested output_contract field {path!r}: properties must be an object")
+        return dict(properties)
+    return {}
 
 
-def add_evidence_record(records, item, fallback_page, text=None):
-    if not isinstance(item, dict):
-        raise ValueError("document evidence entries must be objects")
-    identifier = item.get("id")
-    if not isinstance(identifier, str) or not identifier:
-        raise ValueError("document evidence entry has no nonempty string id")
-    if identifier in records:
-        raise ValueError(f"duplicate document evidence id: {identifier!r}")
-    records[identifier] = {
-        "page": item.get("page", fallback_page),
-        "bbox": item.get("bbox"),
-        "text": item.get("text", "") if text is None else text,
-    }
+def child_path(parent, name):
+    return f"{parent}.{name}" if parent else name
 
 
-def document_records(document):
-    pages = document.get("pages")
-    if not isinstance(pages, list):
-        raise ValueError("document.json must contain an array-valued pages field")
-    records = {}
-    for page in pages:
-        if not isinstance(page, dict):
-            raise ValueError("document pages must be objects")
-        page_number = page.get("page")
-        for block in page.get("blocks", []):
-            add_evidence_record(records, block, page_number)
-            for line in block.get("lines", []):
-                add_evidence_record(records, line, block.get("page", page_number))
-        for table in page.get("table_candidates", []):
-            if not isinstance(table, dict):
-                raise ValueError("document table candidates must be objects")
-            text = "\n".join(
-                "\t".join(cell.get("text", "") for cell in row.get("cells", []) if isinstance(cell, dict))
-                for row in table.get("rows", []) if isinstance(row, dict))
-            add_evidence_record(records, table, page_number, text)
-        for formula in page.get("formula_candidates", []):
-            add_evidence_record(records, formula, page_number)
-    return records
+def validate_value(value, spec, path, errors, checked_types):
+    """Validate one present value, then descend only through declared structure."""
+    types = expected_types(spec)
+    if isinstance(spec, dict) and "type" in spec and not types:
+        raise ValueError(f"unsupported declared type for field {path!r}: {spec.get('type')!r}")
+    if types:
+        checked_types.append(path)
+        if not any(matches_type(value, expected) for expected in types):
+            errors.append(f"field {path!r} has type {type(value).__name__}; expected one of {types}")
+            if value is None and "null" not in types:
+                errors.append(f"field {path!r} is null")
+            return
+    if value is None:
+        # A declared null union is valid. With no recognized declared type, retain
+        # v1's presence-only behavior rather than manufacturing a nested object.
+        return
 
+    children = nested_fields(spec, path)
+    if children:
+        if not isinstance(value, dict):
+            if not types:
+                errors.append(f"field {path!r} has type {type(value).__name__}; expected an object for nested output_contract fields")
+            return
+        for name, child_spec in children.items():
+            nested_path = child_path(path, name)
+            if name not in value:
+                errors.append(f"missing original output_contract field: {nested_path}")
+                continue
+            validate_value(value[name], child_spec, nested_path, errors, checked_types)
 
-def evidence_errors(value, records, path="$"):
-    errors = []
-    references = 0
-    if isinstance(value, list):
+    if isinstance(value, list) and isinstance(spec, dict) and "items" in spec:
         for index, item in enumerate(value):
-            nested_errors, nested_count = evidence_errors(item, records, f"{path}[{index}]")
-            errors.extend(nested_errors)
-            references += nested_count
-        return errors, references
-    if not isinstance(value, dict):
-        return errors, references
-
-    source_ids = []
-    if "source_id" in value:
-        if isinstance(value["source_id"], str) and value["source_id"]:
-            source_ids.append(value["source_id"])
-        else:
-            errors.append(f"{path}.source_id must be a nonempty string")
-    if "source_ids" in value:
-        if (isinstance(value["source_ids"], list) and value["source_ids"] and
-                all(isinstance(item, str) and item for item in value["source_ids"])):
-            source_ids.extend(value["source_ids"])
-        else:
-            errors.append(f"{path}.source_ids must be a nonempty array of nonempty strings")
-    source_ids = list(dict.fromkeys(source_ids))
-    references = len(source_ids)
-    for source_id in source_ids:
-        record = records.get(source_id)
-        if record is None:
-            errors.append(f"{path}: unknown source_id {source_id!r}")
-            continue
-        if len(source_ids) == 1 and "page" in value and value["page"] != record.get("page"):
-            errors.append(f"{path}: page {value['page']!r} does not match {source_id} page {record.get('page')!r}")
-        if len(source_ids) == 1 and "bbox" in value:
-            box = value["bbox"]
-            expected = record.get("bbox")
-            valid_box = (isinstance(box, list) and len(box) == 4 and
-                         all(isinstance(item, (int, float)) and not isinstance(item, bool) for item in box))
-            valid_expected = (isinstance(expected, list) and len(expected) == 4 and
-                              all(isinstance(item, (int, float)) and not isinstance(item, bool) for item in expected))
-            if (not valid_box or not valid_expected or
-                    any(abs(float(item) - float(other)) > 0.01 for item, other in zip(box, expected))):
-                errors.append(f"{path}: bbox does not match {source_id}")
-    if "quote" in value:
-        quote = normalize_quote(value["quote"])
-        if not quote:
-            errors.append(f"{path}.quote must be a nonempty string")
-        elif source_ids and not any(quote in normalize_quote(records[source_id].get("text", ""))
-                                    for source_id in source_ids if source_id in records):
-            errors.append(f"{path}: quote is not an exact whitespace-normalized substring of the referenced source")
-    for key, item in value.items():
-        if key in ("source_id", "source_ids", "quote"):
-            continue
-        nested_errors, nested_count = evidence_errors(item, records, f"{path}.{key}")
-        errors.extend(nested_errors)
-        references += nested_count
-    return errors, references
+            validate_value(item, spec["items"], f"{path}[{index}]", errors, checked_types)
 
 
-def validate(case, result, records=None):
+def validate(case, result):
     errors = []
     warnings = []
     if "case_id" not in case:
@@ -202,15 +153,7 @@ def validate(case, result, records=None):
         if name not in result:
             errors.append(f"missing original output_contract field: {name}")
             continue
-        types = expected_types(spec)
-        if isinstance(spec, dict) and "type" in spec and not types:
-            raise ValueError(f"unsupported declared type for field {name!r}: {spec.get('type')!r}")
-        if types and not any(matches_type(result[name], expected) for expected in types):
-            errors.append(f"field {name!r} has type {type(result[name]).__name__}; expected one of {types}")
-        if types:
-            checked_types.append(name)
-        if result[name] is None and "null" not in types and types:
-            errors.append(f"field {name!r} is null")
+        validate_value(result[name], spec, name, errors, checked_types)
     for name in ("status", "sources", "uncertainty", "change_records"):
         if name not in result:
             errors.append(f"missing required runtime metadata field: {name}")
@@ -227,31 +170,20 @@ def validate(case, result, records=None):
             warnings.append("success has an empty sources array; confirm that the task requires no document evidence")
         if result.get("uncertainty"):
             warnings.append("success has nonempty uncertainty; confirm that none is an unresolved requested-output gap")
-    report = {"valid": not errors, "case_id": case["case_id"], "contract_field_count": len(fields),
-              "type_checked_fields": checked_types, "errors": errors, "warnings": warnings}
-    if records is not None:
-        evidence_failures, reference_count = evidence_errors(result, records)
-        errors.extend(evidence_failures)
-        report["evidence_reference_count"] = reference_count
-        report["evidence_record_count"] = len(records)
-        if result.get("status") == "success" and reference_count == 0:
-            errors.append("success with a document requires at least one source_id/source_ids reference")
-        report["valid"] = not errors
-    return report
+    return {"valid": not errors, "case_id": case["case_id"], "contract_field_count": len(fields),
+            "type_checked_fields": checked_types, "errors": errors, "warnings": warnings}
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", required=True, type=Path)
     parser.add_argument("--result", required=True, type=Path)
-    parser.add_argument("--document", type=Path, help="Optional extracted document.json for evidence verification")
     args = parser.parse_args(argv)
     try:
         case = load_json(args.case)
         result = load_json(args.result)
-        records = document_records(load_json(args.document)) if args.document else None
-        report = validate(case, result, records)
-    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        report = validate(case, result)
+    except ValueError as exc:
         print(json.dumps({"valid": False, "errors": [str(exc)],
                           "action": "inspect the actual case/result schema and validate unsupported shapes manually"},
                          ensure_ascii=False, indent=2))

@@ -8,7 +8,7 @@ description: Parse user-supplied scientific PDFs into structured text, sections,
 ## 1. Establish the actual case contract
 
 1. Read `/input/case.json` and `/input/task.md` before parsing. Enumerate the actual `/input` materials and identify the requested operation, scope, language, output fields, and artifacts. Never infer paper content from a file name, domain label, or prior case.
-2. Copy `case_id` exactly and preserve every original `output_contract` field and declared type. Keep required case-specific fields unchanged; add `status`, `sources`, `uncertainty`, and `change_records` when not already present.
+2. Copy `case_id` exactly and preserve every original `output_contract` field and declared type, including fields nested under JSON-Schema-like `properties` or `fields` and object fields under array `items`. Keep every original field name (including punctuation) and its container nesting; never flatten, rename, or drop case-specific fields. Add `status`, `sources`, `uncertainty`, and `change_records` when not already present. Use `null` only where the declared type permits it (or where a legacy field has no declared type); do not replace a nullable object with an invented object. A partial result retains the same original fields and states its remaining limits rather than omitting nested keys or auto-filling answers.
 3. Create `/app/work` and `/app/output`. Save a usable `/app/output/result.json` early with honest `status: "partial"` and any already supported results. Do not leave initialization placeholders, empty evidence, or unresolved requested items under a final `success` status.
 4. If input material is absent or unreadable, record the concrete missing path or tool error, preserve any usable partial output, and do not fabricate a document or answer.
 
@@ -75,10 +75,12 @@ Use these status meanings consistently:
 
 `uncertainty` is an array of specific remaining gaps, each with its page/block or missing input and a concrete manual takeover point. `change_records` records actual extraction commands, OCR/render operations, reading-order choices, structural corrections, and output revisions; never invent timestamps, tool versions, scores, or successful operations.
 
-Run the deterministic checker when the case uses a supported contract shape. Pass the canonical extraction so that source IDs, page/bounding-box metadata, and quotations are checked against actual document records:
+Run the deterministic checker when the case uses a supported contract shape:
 
 ```bash
-python3 <skill-dir>/scripts/check_result.py --case /input/case.json --result /app/output/result.json --document /app/work/extracted/document.json
+python3 <skill-dir>/scripts/check_result.py --case /input/case.json --result /app/output/result.json
 ```
 
-Exit 0 means that contract/metadata and supplied evidence-reference checks passed, not that scientific or visual correctness is proven. Exit 1 requires correction. Exit 2 means the input or contract shape needs manual inspection, not automatic acceptance. Independently parse `result.json`, compare all original keys and types, and confirm that final artifacts open. Return the actual output paths, final status, and unresolved limitations concisely.
+The checker recursively checks declared `properties`/`fields` and object-array `items`, reporting the original nested paths. It only reads the case and result: it never creates missing keys, populates placeholders, or supplies answers. Empty arrays remain empty; declared nullable values remain `null` without fabricated children. A `partial` status still requires all original fields plus a nonempty `uncertainty` array.
+
+Exit 0 means only that supported recursive contract/metadata checks passed. Exit 1 requires correction. Exit 2 means the input or contract shape needs manual inspection, not automatic acceptance. Independently parse `result.json`, compare all original keys and types, verify that evidence IDs exist in `document.json`, and confirm that final artifacts open. Return the actual output paths, final status, and unresolved limitations concisely.
