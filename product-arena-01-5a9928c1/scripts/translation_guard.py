@@ -342,6 +342,49 @@ def contract_template(contract: Any) -> dict[str, Any]:
     return copy.deepcopy(contract)
 
 
+def nested_output_contract_fields(contract: Any, result_fields: dict[str, Any]) -> list[str]:
+    """Return missing paths for recursively initialized schema object properties.
+
+    Only JSON-Schema-like roots and ``fields`` mappings declare nested fields. Plain
+    mappings remain editable initial values, and top-level canonical result fields are
+    supplied by the exporter rather than by the Agent's result_fields skeleton.
+    """
+
+    def missing_from_schema(schema: Any, value: Any, prefix: str) -> list[str]:
+        if not isinstance(schema, dict) or "default" in schema:
+            return []
+        properties = schema.get("properties")
+        if schema.get("type") != "object" and not isinstance(properties, dict):
+            return []
+        if not isinstance(properties, dict):
+            return []
+        missing: list[str] = []
+        for name, child_schema in properties.items():
+            path = f"{prefix}.{name}"
+            if not isinstance(value, dict) or name not in value:
+                missing.append(path)
+            else:
+                missing.extend(missing_from_schema(child_schema, value[name], path))
+        return missing
+
+    if not isinstance(contract, dict):
+        return []
+    if isinstance(contract.get("properties"), dict) or contract.get("type") == "object":
+        schemas = contract.get("properties", {})
+    elif isinstance(contract.get("fields"), dict):
+        schemas = contract["fields"]
+    else:
+        return []
+    if not isinstance(schemas, dict):
+        return []
+    missing_paths: list[str] = []
+    for field, schema in schemas.items():
+        if field in CANONICAL_RESULT_FIELDS or field not in result_fields:
+            continue
+        missing_paths.extend(missing_from_schema(schema, result_fields[field], field))
+    return sorted(set(missing_paths))
+
+
 def load_glossary(path: Path) -> dict[str, Any]:
     glossary = load_json(path)
     if not isinstance(glossary, dict) or not isinstance(glossary.get("entries"), list):
@@ -774,13 +817,15 @@ def validate_data(
     if not isinstance(result_fields, dict):
         add_finding(findings, "missing_result_fields", "result_fields must be an editable object retaining the output_contract fields.")
     else:
-        required_result_fields = set(contract_template(package.get("output_contract")))
-        missing_result_fields = sorted(required_result_fields - set(result_fields) - CANONICAL_RESULT_FIELDS)
-        for field in missing_result_fields:
+        contract = package.get("output_contract")
+        required_result_fields = set(contract_template(contract))
+        missing_result_fields = required_result_fields - set(result_fields) - CANONICAL_RESULT_FIELDS
+        missing_result_fields.update(nested_output_contract_fields(contract, result_fields))
+        for field in sorted(missing_result_fields):
             add_finding(
                 findings,
                 "missing_output_contract_field",
-                "An original output_contract field was removed from result_fields.",
+                "A declared output_contract field was removed from result_fields.",
                 field=field,
             )
     complete = all_translated and not global_unresolved
@@ -804,6 +849,7 @@ def validate_data(
             "status, rationale, unresolved items, and six relation reviews",
             "numbers, numeric units, citations, DOIs, TeX math, and figure/table/equation IDs",
             "literal glossary preferred/accepted targets, conflicts, and accepted-target drift",
+            "top-level and recursively declared output-contract field retention",
         ],
     }
     return report, glossary

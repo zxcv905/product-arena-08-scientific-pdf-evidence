@@ -151,6 +151,10 @@ Do not edit `segment_id`, `source_order`, `source_text`, `source_span`, `source_
 
 The original object is also retained verbatim as result field `output_contract`. Canonical export fields overwrite same-named placeholders with actual data. Existing unknown fields in an earlier valid result are retained, but the package's `result_fields` is the authoritative place to populate task-specific fields. The exporter cannot infer the meaning of an unfamiliar custom field; the Agent must fill it from the actual task.
 
+Validation applies the retention rule recursively to object properties initialized under JSON-Schema-like contracts and `fields` mappings. Removing a nested custom answer, paragraph, or terminology property produces `missing_output_contract_field` with a dotted path such as `answer.terminology.entries`; replacing a declared custom object with a scalar likewise leaves its declared children missing. The initial `segment` result already contains these nested placeholders and remains an honest exportable `partial`. Top-level canonical result fields need not be duplicated in `result_fields`, because `export` supplies them. Plain field-to-initial-value mappings are not reinterpreted as nested schemas, and schema defaults retain their existing initialization behavior.
+
+This guard checks field presence, not whether a custom value is nonempty, well-typed, scientifically correct, or synchronized in meaning with a segment. The Agent must populate task-specific values and read them back alongside the exporter-generated per-segment `evidence` and current `glossary` snapshot. An invalid `export` does not overwrite the last saved result or Markdown.
+
 ## QA rules and their limits
 
 For each non-empty draft/final target, validation compares multisets of:
@@ -166,7 +170,7 @@ A mismatch is a conservative error to inspect, not proof that the translation is
 
 English and Chinese figure/table/equation labels are mapped by kind, so `Figure 1` → `图 1` is valid and does **not** require the English word `Figure`. An unrecognized target-language label attached to the same ID is accepted only with `identifier_label_unverified` warning for human label review. A recognized change such as `Figure 1` → `Table 1`, a missing ID, or an added ID is an error.
 
-Validation also enforces status/rationale/unresolved/review consistency and literal glossary use. Human readback remains mandatory for negation, scope, conditions, modality, anaphora, and causal/concessive relations. No surface check establishes translation adequacy.
+Validation also enforces status/rationale/unresolved/review consistency, literal glossary use, and top-level plus recursively declared output-contract field presence. Human readback remains mandatory for negation, scope, conditions, modality, anaphora, and causal/concessive relations. No surface or field-presence check establishes translation adequacy.
 
 ## Exported result and Markdown
 
